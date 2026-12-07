@@ -1,0 +1,1174 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 team-antimony / r1xo contributors
+
+//! Cross-platform game-directory preparation, local Demonware backend startup,
+//! client/server process spawning (native Windows and Wine/Proton/Whisky/CrossOver
+//! on Linux/macOS), and running-process detection.
+
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+
+use crate::detect::constant_time_eq;
+
+/// Video launch dvars translated to `+set r_mode` / `r_displayMode` / `r_displayRefresh`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VideoOptions {
+    /// Resolution string in `WxH` format (e.g. `"1920x1080"`).
+    pub resolution: Option<String>,
+    /// `"fullscreen"`, `"borderless"`, or `"windowed"`.
+    pub window_mode: Option<String>,
+    /// Refresh rate in Hz (e.g. `144`).
+    pub refresh_hz: Option<u32>,
+}
+
+/// Options for preparing and launching the retail 3.19 client.
+#[derive(Debug, Clone)]
+pub struct ClientLaunchOptions {
+    pub game_dir: PathBuf,
+    pub client_dir: PathBuf,
+    pub exe_path: PathBuf,
+    pub player_name: String,
+    pub game_server: String,
+    pub master: Option<String>,
+    pub skip_intro: bool,
+    pub video: VideoOptions,
+    pub extra_args: Vec<String>,
+    pub wine_bin: Option<PathBuf>,
+    pub wine_prefix: Option<PathBuf>,
+    pub wait: bool,
+    pub steam: String,
+    pub steam_app_id: String,
+    pub steam_sdk_dir: String,
+    pub disable_cef: bool,
+}
+
+/// Options for launching the staged dedicated server (`codoMP_319.exe`).
+#[derive(Debug, Clone)]
+pub struct ServerLaunchOptions {
+    pub server_dir: PathBuf,
+    pub exe_name: Option<String>,
+    pub extra_args: Vec<String>,
+    pub wine_bin: Option<PathBuf>,
+    pub wine_prefix: Option<PathBuf>,
+    pub wait: bool,
+}
+
+/// Outcome of a client or server spawn.
+#[derive(Debug)]
+pub struct LaunchOutcome {
+    pub child: Option<Child>,
+    pub exit_code: Option<i32>,
+    pub logs: Vec<String>,
+}
+
+/// Prepares `<game_dir>` for local play:
+/// - Creates `.orig` backups and writes loopback `dwauth.ini`, `stun.ini`,
+///   `iips.ini`, `buildconfig.ini`, and `cacert.pem` (when `ca.pem` is present).
+/// - Installs the `version.dll` proxy guard into `<game_dir>/version.dll` and
+///   `<game_dir>/IIPS/version.dll` with `.orig` + `.sha256` verification.
+pub fn prepare_game_dir(game_dir: &Path, client_dir: &Path) -> Result<Vec<String>, String> {
+    if !game_dir.is_dir() {
+        return Err(format!(
+            "game directory does not exist: {}",
+            game_dir.display()
+        ));
+    }
+
+    let mut logs = Vec::new();
+
+    ensure_ini_with_backup(
+        &game_dir.join("dwauth.ini"),
+        b"127.0.0.1 3075\r\n127.0.0.1 8443\r\n0x03EA\r\n",
+        &mut logs,
+    )?;
+    ensure_ini_with_backup(&game_dir.join("stun.ini"), b"127.0.0.1\r\n", &mut logs)?;
+    ensure_ini_with_backup(
+        &game_dir.join("iips.ini"),
+        b"enable_iips=1\r\niips_url=\"http://127.0.0.1/\"\r\n",
+        &mut logs,
+    )?;
+    ensure_ini_with_backup(
+        &game_dir.join("buildconfig.ini"),
+        b"build_version=release\r\nbuild_version_column=2\r\nstream=release\r\nmain_version=r1xo\r\n",
+        &mut logs,
+    )?;
+
+    ensure_cacert_319(game_dir, client_dir, &mut logs)?;
+
+    let guard_src = client_dir.join("r1-version.dll");
+    install_guard(game_dir, "version.dll", &guard_src, &mut logs)?;
+
+    let iips_dir = game_dir.join("IIPS");
+    if iips_dir.is_dir() {
+        install_guard(&iips_dir, "version.dll", &guard_src, &mut logs)?;
+    }
+
+    Ok(logs)
+}
+
+/// Ensures `path` contains `desired` bytes, saving the original file to
+/// `<path>.orig` on first modification.
+fn ensure_ini_with_backup(
+    path: &Path,
+    desired: &[u8],
+    logs: &mut Vec<String>,
+) -> Result<(), String> {
+    if let Ok(existing) = fs::read(path) {
+        if existing == desired {
+            return Ok(());
+        }
+        let orig = append_ext(path, "orig");
+        if !orig.exists() {
+            fs::copy(path, &orig).map_err(|e| {
+                format!("failed to back up {} to {}: {e}", path.display(), orig.display())
+            })?;
+            logs.push(format!("backed up {}", orig.display()));
+        }
+    }
+
+    fs::write(path, desired)
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// Appends `.<ext>` to a file path (e.g. `version.dll` -> `version.dll.orig`).
+fn append_ext(path: &Path, ext: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".");
+    os.push(ext);
+    PathBuf::from(os)
+}
+
+/// Ensures `<game_dir>/cacert.pem` includes the local backend CA (`ca.pem`),
+/// keeping the stock CA bundle in `cacert.pem.orig`.
+fn ensure_cacert_319(
+    game_dir: &Path,
+    client_dir: &Path,
+    logs: &mut Vec<String>,
+) -> Result<(), String> {
+    let ca_candidates = [
+        client_dir.join("backend").join("local_auth").join("ca.pem"),
+        client_dir.join("backend").join("ca.pem"),
+    ];
+    let ca_path = match ca_candidates.into_iter().find(|p| p.is_file()) {
+        Some(p) => p,
+        None => {
+            logs.push("local CA (ca.pem) not found; skipping cacert.pem update".to_string());
+            return Ok(());
+        }
+    };
+
+    let ca_bytes = fs::read(&ca_path)
+        .map_err(|e| format!("failed to read {}: {e}", ca_path.display()))?;
+    if ca_bytes.is_empty() {
+        return Ok(());
+    }
+
+    let cacert = game_dir.join("cacert.pem");
+    let orig = append_ext(&cacert, "orig");
+
+    if !orig.exists() && cacert.is_file() {
+        let cur = fs::read(&cacert)
+            .map_err(|e| format!("failed to read {}: {e}", cacert.display()))?;
+        let trimmed = strip_local_ca_tail(&cur);
+        let mut stock_out = trimmed.to_vec();
+        stock_out.extend_from_slice(b"\r\n");
+        fs::write(&orig, &stock_out)
+            .map_err(|e| format!("failed to write {}: {e}", orig.display()))?;
+        logs.push(format!("saved stock {}", orig.display()));
+    }
+
+    let stock = if orig.is_file() {
+        fs::read(&orig).map_err(|e| format!("failed to read {}: {e}", orig.display()))?
+    } else if cacert.is_file() {
+        fs::read(&cacert).map_err(|e| format!("failed to read {}: {e}", cacert.display()))?
+    } else {
+        Vec::new()
+    };
+
+    let mut base = strip_local_ca_tail(&stock);
+    while base.last().is_some_and(|&b| b == b'\r' || b == b'\n') {
+        base = &base[..base.len() - 1];
+    }
+
+    let mut desired = Vec::with_capacity(base.len() + 2 + ca_bytes.len());
+    desired.extend_from_slice(base);
+    if !base.is_empty() {
+        desired.extend_from_slice(b"\n\n");
+    }
+    desired.extend_from_slice(&ca_bytes);
+
+    if let Ok(existing) = fs::read(&cacert) {
+        if existing == desired {
+            return Ok(());
+        }
+    }
+
+    fs::write(&cacert, &desired)
+        .map_err(|e| format!("failed to write {}: {e}", cacert.display()))?;
+    logs.push(format!("updated {} with local CA", cacert.display()));
+    Ok(())
+}
+
+fn strip_local_ca_tail(buf: &[u8]) -> &[u8] {
+    const MARKER: &[u8] = b"# codol-local-ca";
+    if let Some(pos) = buf.windows(MARKER.len()).position(|w| w == MARKER) {
+        &buf[..pos]
+    } else {
+        buf
+    }
+}
+
+/// Installs `guard_src` as `<dir>/<dst_name>` with `.orig` backup and `.sha256` verification.
+pub fn install_guard(
+    dir: &Path,
+    dst_name: &str,
+    guard_src: &Path,
+    logs: &mut Vec<String>,
+) -> Result<(), String> {
+    if !guard_src.is_file() {
+        return Err(format!(
+            "missing guard DLL {}; stage client build first",
+            guard_src.display()
+        ));
+    }
+
+    let src_hash = sha256_file_hex(guard_src)
+        .map_err(|e| format!("cannot hash {}: {e}", guard_src.display()))?;
+
+    let dst = dir.join(dst_name);
+    let bak = append_ext(&dst, "orig");
+    let bak_sha = append_ext(&bak, "sha256");
+    let dst_sha = append_ext(&dst, "sha256");
+
+    let have_dst = dst.is_file();
+    if have_dst {
+        if let Ok(cur_hash) = sha256_file_hex(&dst) {
+            if constant_time_eq(cur_hash.as_bytes(), src_hash.as_bytes()) {
+                return Ok(());
+            }
+        }
+    }
+
+    let have_bak = bak.is_file();
+    let dst_is_shim = have_dst
+        && read_hash_file(&dst_sha)
+            .zip(sha256_file_hex(&dst).ok())
+            .is_some_and(|(saved, cur)| constant_time_eq(saved.as_bytes(), cur.as_bytes()));
+
+    if !have_bak {
+        if have_dst && !dst_is_shim {
+            let hdst = sha256_file_hex(&dst)
+                .map_err(|e| format!("cannot hash {}: {e}", dst.display()))?;
+            fs::copy(&dst, &bak)
+                .map_err(|e| format!("could not back up {}: {e}", dst.display()))?;
+            let hbak = sha256_file_hex(&bak)
+                .map_err(|e| format!("cannot hash backup {}: {e}", bak.display()))?;
+            if !constant_time_eq(hbak.as_bytes(), hdst.as_bytes()) {
+                return Err(format!("backup verification failed for {}", bak.display()));
+            }
+            write_hash_file(&bak_sha, &hdst)?;
+            logs.push(format!("{dst_name}: original saved as {}", bak.display()));
+        }
+    } else {
+        let hbak = sha256_file_hex(&bak)
+            .map_err(|e| format!("cannot hash backup {}: {e}", bak.display()))?;
+        if let Some(saved_bak) = read_hash_file(&bak_sha) {
+            if !constant_time_eq(saved_bak.as_bytes(), hbak.as_bytes()) {
+                return Err(format!(
+                    "{dst_name}: backup {} does not match recorded sha256; refusing to swap",
+                    bak.display()
+                ));
+            }
+        }
+        if have_dst {
+            let hdst = sha256_file_hex(&dst)
+                .map_err(|e| format!("cannot hash {}: {e}", dst.display()))?;
+            if !constant_time_eq(hdst.as_bytes(), hbak.as_bytes()) && !dst_is_shim {
+                return Err(format!(
+                    "{} exists and is neither the shim nor {}; move it away and relaunch",
+                    dst.display(),
+                    bak.display()
+                ));
+            }
+        }
+    }
+
+    fs::copy(guard_src, &dst)
+        .map_err(|e| format!("cannot install {} (is the game running?): {e}", dst.display()))?;
+    let installed_hash = sha256_file_hex(&dst)
+        .map_err(|e| format!("cannot verify installed {}: {e}", dst.display()))?;
+    if !constant_time_eq(installed_hash.as_bytes(), src_hash.as_bytes()) {
+        return Err(format!("installed {} failed sha256 verification", dst.display()));
+    }
+    write_hash_file(&dst_sha, &src_hash)?;
+    logs.push(format!("installed guard {}", dst.display()));
+    Ok(())
+}
+
+/// Resolved `R1MOD_STEAM*` environment variables passed to both the local
+/// backend and the client process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SteamEnv {
+    pub enabled: bool,
+    pub app_id: Option<String>,
+    pub sdk_dir: Option<String>,
+}
+
+fn find_steam_dll(dir_or_dll: &str) -> Option<PathBuf> {
+    let trimmed = dir_or_dll.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    if trimmed.to_ascii_lowercase().ends_with(".dll") && p.is_file() {
+        return Some(p.to_path_buf());
+    }
+    let candidate = p.join("steam_api64.dll");
+    if candidate.is_file() {
+        return Some(candidate);
+    }
+    None
+}
+
+/// Mirrors `main.c:steam_prepare`: resolves `R1MOD_STEAM`, `R1MOD_STEAM_APPID`,
+/// and `R1MOD_STEAM_SDK_DIR` from `steam`, `steam_app_id`, `steam_sdk_dir`,
+/// `STEAM_SDK_DIR`, and `client_dir`.
+pub fn resolve_steam_env(
+    mode: &str,
+    app_id: &str,
+    sdk_dir: &str,
+    env_sdk_dir: Option<&str>,
+    client_dir: &Path,
+) -> SteamEnv {
+    let m = mode.trim().to_ascii_lowercase();
+    let app = app_id.trim();
+    let app_opt = if app.is_empty() {
+        None
+    } else {
+        Some(app.to_string())
+    };
+
+    if matches!(m.as_str(), "0" | "off" | "false") {
+        return SteamEnv {
+            enabled: false,
+            app_id: app_opt,
+            sdk_dir: None,
+        };
+    }
+
+    let mut dll_path = find_steam_dll(sdk_dir)
+        .or_else(|| env_sdk_dir.and_then(find_steam_dll))
+        .or_else(|| find_steam_dll(&client_dir.to_string_lossy()));
+
+    let explicit_on = matches!(m.as_str(), "1" | "on" | "true");
+    let enabled = if explicit_on {
+        true
+    } else {
+        app_opt.is_some() && dll_path.is_some()
+    };
+
+    if !enabled {
+        dll_path = None;
+    }
+
+    let sdk_out = dll_path
+        .map(|p| p.to_string_lossy().into_owned())
+        .or_else(|| {
+            let s = sdk_dir.trim();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            }
+        });
+
+    SteamEnv {
+        enabled,
+        app_id: app_opt,
+        sdk_dir: sdk_out,
+    }
+}
+
+fn apply_steam_and_cef_env(cmd: &mut Command, steam: Option<&SteamEnv>, disable_cef: Option<bool>) {
+    if let Some(st) = steam {
+        cmd.env("R1MOD_STEAM", if st.enabled { "1" } else { "0" });
+        if let Some(app_id) = &st.app_id {
+            cmd.env("R1MOD_STEAM_APPID", app_id);
+        } else {
+            cmd.env_remove("R1MOD_STEAM_APPID");
+        }
+        if let Some(sdk_dir) = &st.sdk_dir {
+            cmd.env("R1MOD_STEAM_SDK_DIR", sdk_dir);
+        } else {
+            cmd.env_remove("R1MOD_STEAM_SDK_DIR");
+        }
+    }
+    if let Some(off) = disable_cef {
+        if off {
+            cmd.env("R1MOD_DISABLE_CEF", "1");
+        } else {
+            cmd.env_remove("R1MOD_DISABLE_CEF");
+        }
+    }
+}
+
+/// Starts the local Demonware backend (`backend/local_auth/server.py`) if
+/// present in `client_dir` and ports 8443/3075 are not already listening.
+pub fn ensure_local_backend(
+    client_dir: &Path,
+    player_name: &str,
+    game_server: &str,
+    logs: &mut Vec<String>,
+) -> Result<Option<Child>, String> {
+    ensure_local_backend_with_log(client_dir, player_name, game_server, None, None, None, logs)
+}
+
+/// Starts the local Demonware backend (`backend/local_auth/server.py`) with
+/// `CREATE_NO_WINDOW` on Windows, piping stdout/stderr asynchronously to
+/// `backend.log` and an optional UI log channel (`log_tx`).
+pub fn ensure_local_backend_with_log(
+    client_dir: &Path,
+    player_name: &str,
+    game_server: &str,
+    steam: Option<&SteamEnv>,
+    log_tx: Option<mpsc::Sender<String>>,
+    backend_log_path: Option<&Path>,
+    logs: &mut Vec<String>,
+) -> Result<Option<Child>, String> {
+    let server_py = client_dir
+        .join("backend")
+        .join("local_auth")
+        .join("server.py");
+    if !server_py.is_file() {
+        logs.push("local_auth/server.py not present; skipping local backend startup".to_string());
+        return Ok(None);
+    }
+
+    if tcp_port_open(8443) && tcp_port_open(3075) {
+        logs.push("local backend already listening on 8443/3075".to_string());
+        return Ok(None);
+    }
+
+    let python = find_python(client_dir).ok_or_else(|| {
+        "Python interpreter not found for local_auth/server.py".to_string()
+    })?;
+
+    let backend_dir = client_dir.join("backend");
+    let mut cmd = Command::new(&python);
+    cmd.current_dir(&backend_dir)
+        .args([
+            "-E",
+            "-s",
+            "-m",
+            "local_auth.server",
+            "--player",
+            player_name,
+            "--port",
+            "8443",
+            "--lobby-port",
+            "3075",
+            "--discovery-port",
+            "3074",
+            "--stun-port",
+            "8000",
+            "--game-server",
+            game_server,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_steam_and_cef_env(&mut cmd, steam, None);
+    apply_no_window(&mut cmd);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to start local backend ({}): {e}", python.display()))?;
+
+    let default_log = backend_dir.join("backend.log");
+    let log_file_path = backend_log_path.unwrap_or(&default_log);
+    if let Some(parent) = log_file_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let log_writer = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_file_path)
+        .ok()
+        .map(BufWriter::new);
+    let shared_log = Arc::new(Mutex::new(log_writer));
+
+    if let Some(stdout) = child.stdout.take() {
+        pipe_stream_to_log(stdout, "[backend] ", log_tx.clone(), Arc::clone(&shared_log));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        pipe_stream_to_log(stderr, "[backend] ", log_tx, shared_log);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if tcp_port_open(8443) && tcp_port_open(3075) {
+            logs.push("local backend ready on TCP 8443 & 3075".to_string());
+            return Ok(Some(child));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    logs.push("warning: local backend did not open 8443/3075 within 10s".to_string());
+    Ok(Some(child))
+}
+
+fn pipe_stream_to_log<R: Read + Send + 'static>(
+    stream: R,
+    prefix: &'static str,
+    log_tx: Option<mpsc::Sender<String>>,
+    log_file: Arc<Mutex<Option<BufWriter<File>>>>,
+) {
+    thread::spawn(move || {
+        let reader = BufReader::new(stream);
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim_end();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(mut guard) = log_file.lock() {
+                if let Some(writer) = guard.as_mut() {
+                    let _ = writeln!(writer, "{trimmed}");
+                    let _ = writer.flush();
+                }
+            }
+            if let Some(tx) = &log_tx {
+                let _ = tx.send(format!("{prefix}{trimmed}"));
+            }
+        }
+    });
+}
+
+/// Applies `CREATE_NO_WINDOW` (`0x0800_0000`) on Windows so helper processes
+/// never flash or linger as a background console window.
+fn apply_no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+fn find_python(client_dir: &Path) -> Option<PathBuf> {
+    let bundled = client_dir.join("python").join("python.exe");
+    if bundled.is_file() {
+        return Some(bundled);
+    }
+    for name in ["python3", "python"] {
+        if let Some(found) = find_on_path(name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn tcp_port_open(port: u16) -> bool {
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
+}
+
+/// Builds the video dvar CLI arguments (`+set r_mode`, `r_displayMode`, `r_displayRefresh`).
+pub fn build_video_args(video: &VideoOptions) -> Vec<String> {
+    let mut args = Vec::new();
+
+    if let Some(res) = &video.resolution {
+        if let Some((w_str, h_str)) = res.trim().split_once('x') {
+            if let (Ok(w), Ok(h)) = (w_str.parse::<u32>(), h_str.parse::<u32>()) {
+                if (1024..=16384).contains(&w) && (720..=16384).contains(&h) {
+                    args.push("+set".to_string());
+                    args.push("r_mode".to_string());
+                    args.push(format!("{w}x{h}"));
+                }
+            }
+        }
+    }
+
+    if let Some(mode) = &video.window_mode {
+        let mapped = match mode.trim().to_ascii_lowercase().as_str() {
+            "fullscreen" => Some("fullscreen"),
+            "borderless" => Some("windowed fullscreen (no border)"),
+            "windowed" => Some("windowed"),
+            _ => None,
+        };
+        if let Some(val) = mapped {
+            args.push("+set".to_string());
+            args.push("r_displayMode".to_string());
+            args.push(val.to_string());
+        }
+    }
+
+    if let Some(hz) = video.refresh_hz {
+        if (24..=500).contains(&hz) {
+            args.push("+set".to_string());
+            args.push("r_displayRefresh".to_string());
+            args.push(format!("{hz} Hz"));
+        }
+    }
+
+    args
+}
+
+/// Prepares the game directory, starts the local backend if present, and spawns
+/// `codoMP_client_shipRetail.exe` natively on Windows or via Wine/Proton/Whisky/CrossOver
+/// on Linux/macOS.
+pub fn launch_client(opts: &ClientLaunchOptions) -> Result<LaunchOutcome, String> {
+    launch_client_with_log(opts, None, None)
+}
+
+/// Same as [`launch_client`], while forwarding local backend stdout/stderr lines
+/// to `log_tx` and `backend_log_path` (defaulting to `<client_dir>/backend/backend.log`).
+pub fn launch_client_with_log(
+    opts: &ClientLaunchOptions,
+    log_tx: Option<mpsc::Sender<String>>,
+    backend_log_path: Option<&Path>,
+) -> Result<LaunchOutcome, String> {
+    let mut logs = prepare_game_dir(&opts.game_dir, &opts.client_dir)?;
+    let env_sdk = env::var("STEAM_SDK_DIR").ok();
+    let steam_env = resolve_steam_env(
+        &opts.steam,
+        &opts.steam_app_id,
+        &opts.steam_sdk_dir,
+        env_sdk.as_deref(),
+        &opts.client_dir,
+    );
+    let _backend_child = ensure_local_backend_with_log(
+        &opts.client_dir,
+        &opts.player_name,
+        &opts.game_server,
+        Some(&steam_env),
+        log_tx,
+        backend_log_path,
+        &mut logs,
+    )?;
+
+    let mut game_args = vec!["-q".to_string()];
+    game_args.extend(build_video_args(&opts.video));
+    game_args.extend(opts.extra_args.iter().cloned());
+
+    let mut cmd = build_windows_or_wine_command(
+        &opts.exe_path,
+        &opts.game_dir,
+        &game_args,
+        opts.wine_bin.as_deref(),
+        opts.wine_prefix.as_deref(),
+        true,
+    )?;
+
+    let exe_name = opts
+        .exe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("codoMP_client_shipRetail.exe");
+
+    cmd.env("R1MOD_HOME", &opts.client_dir);
+    cmd.env("R1MOD_GAME_DIR", &opts.game_dir);
+    cmd.env("R1MOD_TARGET_EXE", exe_name);
+    cmd.env("R1MOD_RUNTIME_UNPACK_319", "1");
+    cmd.env("R1MOD_PLAYER", &opts.player_name);
+    cmd.env(
+        "R1MOD_VERSION",
+        option_env!("R1_VERSION").unwrap_or("0.0.0-dev"),
+    );
+    cmd.env(
+        "R1MOD_CHANNEL",
+        option_env!("R1_BUILD_CHANNEL").unwrap_or("dev"),
+    );
+
+    let backend_dir = opts.client_dir.join("backend");
+    if backend_dir.is_dir() {
+        cmd.env("R1MOD_BACKEND_DIR", &backend_dir);
+    }
+    if opts.skip_intro {
+        cmd.env("R1MOD_SKIP_INTRO", "1");
+    } else {
+        cmd.env_remove("R1MOD_SKIP_INTRO");
+    }
+    if let Some(master) = &opts.master {
+        if !master.trim().is_empty() {
+            cmd.env("R1MOD_MASTER", master.trim());
+        }
+    }
+    apply_steam_and_cef_env(&mut cmd, Some(&steam_env), Some(opts.disable_cef));
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("could not start {}: {e}", opts.exe_path.display()))?;
+    logs.push(format!(
+        "started client pid {} ({})",
+        child.id(),
+        opts.exe_path.display()
+    ));
+
+    if opts.wait {
+        let status = child
+            .wait()
+            .map_err(|e| format!("failed waiting for client: {e}"))?;
+        let code = status.code();
+        logs.push(format!("client exited with {:?}", code));
+        return Ok(LaunchOutcome {
+            child: None,
+            exit_code: code,
+            logs,
+        });
+    }
+
+    Ok(LaunchOutcome {
+        child: Some(child),
+        exit_code: None,
+        logs,
+    })
+}
+
+/// Launches the staged dedicated server (`codoMP_319.exe`) natively on Windows
+/// or via Wine on Unix.
+pub fn launch_server(opts: &ServerLaunchOptions) -> Result<LaunchOutcome, String> {
+    let exe_name = opts.exe_name.as_deref().unwrap_or("codoMP_319.exe");
+    let direct = opts.server_dir.join(exe_name);
+    let in_bin = opts.server_dir.join("bin").join(exe_name);
+    let exe_path = if direct.is_file() {
+        direct
+    } else if in_bin.is_file() {
+        in_bin
+    } else {
+        return Err(format!(
+            "staged dedicated server not found in {} (checked {} and {})",
+            opts.server_dir.display(),
+            direct.display(),
+            in_bin.display()
+        ));
+    };
+
+    let mut cmd = build_windows_or_wine_command(
+        &exe_path,
+        &opts.server_dir,
+        &opts.extra_args,
+        opts.wine_bin.as_deref(),
+        opts.wine_prefix.as_deref(),
+        false,
+    )?;
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("could not start server {}: {e}", exe_path.display()))?;
+
+    let mut logs = vec![format!(
+        "started dedicated server pid {} ({})",
+        child.id(),
+        exe_path.display()
+    )];
+
+    if opts.wait {
+        let status = child
+            .wait()
+            .map_err(|e| format!("failed waiting for server: {e}"))?;
+        let code = status.code();
+        logs.push(format!("server exited with {:?}", code));
+        return Ok(LaunchOutcome {
+            child: None,
+            exit_code: code,
+            logs,
+        });
+    }
+
+    Ok(LaunchOutcome {
+        child: Some(child),
+        exit_code: None,
+        logs,
+    })
+}
+
+/// Constructs a native Windows `Command` or a Unix Wine/Proton/Whisky/CrossOver `Command`.
+fn build_windows_or_wine_command(
+    exe_path: &Path,
+    working_dir: &Path,
+    args: &[String],
+    wine_bin: Option<&Path>,
+    wine_prefix: Option<&Path>,
+    inject_version_override: bool,
+) -> Result<Command, String> {
+    if cfg!(target_os = "windows") {
+        let mut cmd = Command::new(exe_path);
+        cmd.current_dir(working_dir).args(args);
+        return Ok(cmd);
+    }
+
+    let wine = match wine_bin {
+        Some(p) => p.to_path_buf(),
+        None => detect_wine_binary().ok_or_else(|| {
+            "Wine/Proton/Whisky/CrossOver not found; pass --wine or set R1XO_WINE".to_string()
+        })?,
+    };
+
+    let mut cmd = Command::new(&wine);
+    cmd.current_dir(working_dir).arg(exe_path).args(args);
+
+    if let Some(prefix) = wine_prefix {
+        cmd.env("WINEPREFIX", prefix);
+    }
+
+    if inject_version_override {
+        let overrides = match env::var("WINEDLLOVERRIDES") {
+            Ok(existing) if !existing.is_empty() => {
+                if existing.contains("version=") {
+                    existing
+                } else {
+                    format!("{existing};version=n,b")
+                }
+            }
+            _ => "version=n,b".to_string(),
+        };
+        cmd.env("WINEDLLOVERRIDES", overrides);
+    }
+
+    Ok(cmd)
+}
+
+/// Auto-detects a Wine, Proton, Whisky, CrossOver, or GPTK binary on Unix hosts.
+pub fn detect_wine_binary() -> Option<PathBuf> {
+    for name in ["wine64", "wine"] {
+        if let Some(p) = find_on_path(name) {
+            return Some(p);
+        }
+    }
+
+    let candidates: &[&str] = if cfg!(target_os = "macos") {
+        &[
+            "/Applications/Whisky.app/Contents/Resources/Libraries/Wine/bin/wine64",
+            "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wine",
+            "/opt/homebrew/bin/wine64",
+            "/opt/homebrew/bin/wine",
+            "/usr/local/bin/wine64",
+            "/usr/local/bin/wine",
+        ]
+    } else {
+        &["/usr/bin/wine64", "/usr/bin/wine", "/usr/local/bin/wine"]
+    };
+
+    for raw in candidates {
+        let p = PathBuf::from(raw);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    // Check Steam Proton installations on Linux.
+    if cfg!(target_os = "linux") {
+        if let Ok(home) = env::var("HOME") {
+            let steam_common = PathBuf::from(home)
+                .join(".local/share/Steam/steamapps/common");
+            if let Ok(entries) = fs::read_dir(steam_common) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name.to_string_lossy().starts_with("Proton") {
+                        let proton_wine = entry.path().join("files/bin/wine");
+                        if proton_wine.is_file() {
+                            return Some(proton_wine);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn find_on_path(bin: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let with_exe = dir.join(format!("{bin}.exe"));
+            if with_exe.is_file() {
+                return Some(with_exe);
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` if a CoDOL 3.19 client or dedicated server process is currently running.
+///
+/// Used by atomic staging/update and profile-switch operations to refuse swaps
+/// while game binaries are locked.
+pub fn is_client_or_server_running() -> bool {
+    const TARGETS: &[&str] = &[
+        "codomp_client_shipretail.exe",
+        "codomp_319.exe",
+        "codomp_319_debug.exe",
+    ];
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("tasklist");
+        cmd.args(["/FO", "CSV", "/NH"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        apply_no_window(&mut cmd);
+        if let Ok(out) = cmd.output() {
+            let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            return TARGETS.iter().any(|t| text.contains(t));
+        }
+        false
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if !name.to_string_lossy().chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                let cmdline_path = entry.path().join("cmdline");
+                if let Ok(bytes) = fs::read(cmdline_path) {
+                    let lower = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+                    if TARGETS.iter().any(|t| lower.contains(t)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("ps")
+            .args(["-ax", "-o", "args="])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            return TARGETS.iter().any(|t| text.contains(t));
+        }
+        false
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in &digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    Ok(out)
+}
+
+fn read_hash_file(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn write_hash_file(path: &Path, hex: &str) -> Result<(), String> {
+    fs::write(path, format!("{hex}\r\n"))
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_test_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("r1xo_launch_test_{label}_{nanos}"));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn video_args_formats_valid_dvars_and_ignores_invalid() {
+        let opts = VideoOptions {
+            resolution: Some("1920x1080".to_string()),
+            window_mode: Some("borderless".to_string()),
+            refresh_hz: Some(144),
+        };
+        assert_eq!(
+            build_video_args(&opts),
+            vec![
+                "+set",
+                "r_mode",
+                "1920x1080",
+                "+set",
+                "r_displayMode",
+                "windowed fullscreen (no border)",
+                "+set",
+                "r_displayRefresh",
+                "144 Hz",
+            ]
+        );
+
+        let bad = VideoOptions {
+            resolution: Some("640x480".to_string()),
+            window_mode: Some("unknown".to_string()),
+            refresh_hz: Some(999),
+        };
+        assert!(build_video_args(&bad).is_empty());
+    }
+
+    #[test]
+    fn prepare_game_dir_creates_orig_backups_and_installs_guards() {
+        let root = temp_test_dir("prep");
+        let game_dir = root.join("game");
+        let iips_dir = game_dir.join("IIPS");
+        let client_dir = root.join("client");
+        fs::create_dir_all(&iips_dir).unwrap();
+        fs::create_dir_all(&client_dir).unwrap();
+
+        fs::write(game_dir.join("dwauth.ini"), b"stock dwauth\r\n").unwrap();
+        fs::write(game_dir.join("version.dll"), b"stock version dll").unwrap();
+        fs::write(client_dir.join("r1-version.dll"), b"r1xo proxy dll").unwrap();
+
+        let logs = prepare_game_dir(&game_dir, &client_dir).unwrap();
+        assert!(!logs.is_empty());
+
+        assert_eq!(
+            fs::read(game_dir.join("dwauth.ini.orig")).unwrap(),
+            b"stock dwauth\r\n"
+        );
+        assert_eq!(
+            fs::read(game_dir.join("dwauth.ini")).unwrap(),
+            b"127.0.0.1 3075\r\n127.0.0.1 8443\r\n0x03EA\r\n"
+        );
+        assert_eq!(
+            fs::read(game_dir.join("version.dll.orig")).unwrap(),
+            b"stock version dll"
+        );
+        assert_eq!(
+            fs::read(game_dir.join("version.dll")).unwrap(),
+            b"r1xo proxy dll"
+        );
+        assert_eq!(
+            fs::read(iips_dir.join("version.dll")).unwrap(),
+            b"r1xo proxy dll"
+        );
+        assert!(game_dir.join("version.dll.orig.sha256").is_file());
+        assert!(game_dir.join("version.dll.sha256").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_guard_refuses_tampered_backup() {
+        let root = temp_test_dir("tamper");
+        let game_dir = root.join("game");
+        let client_dir = root.join("client");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::create_dir_all(&client_dir).unwrap();
+
+        let src = client_dir.join("r1-version.dll");
+        fs::write(&src, b"proxy v1").unwrap();
+        fs::write(game_dir.join("version.dll"), b"stock").unwrap();
+
+        let mut logs = Vec::new();
+        install_guard(&game_dir, "version.dll", &src, &mut logs).unwrap();
+
+        // Tamper with backup and update proxy.
+        fs::write(game_dir.join("version.dll.orig"), b"tampered").unwrap();
+        fs::write(&src, b"proxy v2").unwrap();
+
+        let err = install_guard(&game_dir, "version.dll", &src, &mut logs).unwrap_err();
+        assert!(err.contains("does not match recorded sha256"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn steam_env_and_disable_cef_resolution() {
+        let root = temp_test_dir("steam_env");
+        let client_dir = root.join("client");
+        fs::create_dir_all(&client_dir).unwrap();
+
+        // auto without app_id or dll -> off
+        let off = resolve_steam_env("auto", "", "", None, &client_dir);
+        assert!(!off.enabled);
+        assert_eq!(off.app_id, None);
+        assert_eq!(off.sdk_dir, None);
+
+        // auto with app_id + steam_api64.dll in client_dir -> on
+        let dll = client_dir.join("steam_api64.dll");
+        fs::write(&dll, b"stub").unwrap();
+        let auto_on = resolve_steam_env("auto", "480", "", None, &client_dir);
+        assert!(auto_on.enabled);
+        assert_eq!(auto_on.app_id.as_deref(), Some("480"));
+        assert_eq!(
+            auto_on.sdk_dir.as_deref(),
+            Some(dll.to_string_lossy().as_ref())
+        );
+
+        // explicit "0" overrides dll presence
+        let forced_off = resolve_steam_env("0", "480", "", None, &client_dir);
+        assert!(!forced_off.enabled);
+
+        // explicit "1" enables even without dll
+        let empty_dir = root.join("empty");
+        fs::create_dir_all(&empty_dir).unwrap();
+        let forced_on = resolve_steam_env("1", "480", "", None, &empty_dir);
+        assert!(forced_on.enabled);
+        assert_eq!(forced_on.app_id.as_deref(), Some("480"));
+
+        // verify Command env helper sets R1MOD_STEAM*, R1MOD_DISABLE_CEF
+        let mut cmd = Command::new("dummy");
+        apply_steam_and_cef_env(&mut cmd, Some(&auto_on), Some(true));
+        let envs: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs.get("R1MOD_STEAM").map(String::as_str), Some("1"));
+        assert_eq!(envs.get("R1MOD_STEAM_APPID").map(String::as_str), Some("480"));
+        assert_eq!(envs.get("R1MOD_DISABLE_CEF").map(String::as_str), Some("1"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

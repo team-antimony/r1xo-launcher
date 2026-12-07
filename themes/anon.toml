@@ -1,0 +1,48 @@
+# r1xo Launcher — Anon Theme (PAL_ANON)
+# Light green gradient with crisp white panel and forest green accents.
+name = "Anon"
+id = "anon"
+dark = false
+
+[colors]
+bg_top = "#e3f6dc"
+bg_bottom = "#bee5b4"
+panel = "#ffffff"
+panel_line = "#2e7d32"
+border = "#2e7d32"
+
+field = "#ffffff"
+field_line = "#2e7d32"
+field_hot = "#14501a"
+select = "#c8f0c4"
+select_line = "#14501a"
+
+accent = "#1b7a22"
+logo_accent = "#008a1e"
+
+primary = "#1a7c26"
+primary_hot = "#14661f"
+primary_down = "#0c4d14"
+primary_off = "#dde8db"
+primary_text = "#ffffff"
+
+secondary = "#dff2da"
+secondary_hot = "#edf9ea"
+secondary_line = "#2e7d32"
+
+text = "#0b2410"
+text_secondary = "#0b2410"
+text_dim = "#234227"
+text_faint = "#34543a"
+
+ok = "#1b6b22"
+bad = "#a12622"
+warn = "#8a5a00"
+
+[metrics]
+card_rounding = 6.0
+button_rounding = 2.0
+input_rounding = 4.0
+border_width = 1.0
+density = "comfortable"
+font_scale = 1.0

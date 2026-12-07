@@ -1,0 +1,1701 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// Cloudflare R2 manifest release discovery, master metadata caching, verified
+// download, zip-slip-safe extraction, and atomic staging for r1xo-launcher,
+// r1xo-client, and r1xo-server.
+
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read, Write};
+use std::path::{Component as PathComponent, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const DEFAULT_RELEASES_BASE_URL: &str = "https://releases.imaginary.network";
+const USER_AGENT: &str = concat!("r1xo-launcher/", env!("CARGO_PKG_VERSION"));
+const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Relative paths preserved across atomic client/server updates.
+const PRESERVED_RELATIVE_PATHS: &[&str] = &[
+    "r1xo.ini",
+    "profiles",
+    "backend/state",
+    "build/profiles319.sqlite3",
+    "server/config",
+];
+
+pub type Result<T> = std::result::Result<T, ReleaseError>;
+
+#[derive(Debug)]
+pub enum ReleaseError {
+    Http(String),
+    Io(io::Error),
+    Json(String),
+    Zip(String),
+    VerificationFailed { expected: String, actual: String },
+    ProcessRunning(Component),
+    MissingDigest(String),
+    InvalidArchivePath(String),
+    NotFound(String),
+}
+
+impl fmt::Display for ReleaseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Http(msg) => write!(f, "HTTP error: {msg}"),
+            Self::Io(err) => write!(f, "I/O error: {err}"),
+            Self::Json(msg) => write!(f, "JSON parse error: {msg}"),
+            Self::Zip(msg) => write!(f, "Archive error: {msg}"),
+            Self::VerificationFailed { expected, actual } => {
+                write!(f, "SHA-256 mismatch: expected {expected}, got {actual}")
+            }
+            Self::ProcessRunning(comp) => {
+                write!(f, "Cannot update {comp}: process is currently running")
+            }
+            Self::MissingDigest(name) => {
+                write!(f, "Missing or invalid SHA-256 digest for {name}")
+            }
+            Self::InvalidArchivePath(path) => {
+                write!(f, "Rejected unsafe archive entry path: {path}")
+            }
+            Self::NotFound(msg) => write!(f, "Not found: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ReleaseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for ReleaseError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Component {
+    Launcher,
+    Client,
+    Server,
+}
+
+impl Component {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Launcher => "launcher",
+            Self::Client => "client",
+            Self::Server => "server",
+        }
+    }
+}
+
+impl fmt::Display for Component {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Returns the canonical R2 manifest target key for the current OS and architecture.
+pub const fn current_platform_target() -> &'static str {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        "windows-x86_64"
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86"))]
+    {
+        "windows-x86"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        "linux-x86_64"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        "linux-aarch64"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        "macos-aarch64"
+    }
+    #[cfg(not(any(
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+    )))]
+    {
+        "unknown"
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReleaseChannel {
+    #[default]
+    Release,
+    Beta,
+}
+
+impl ReleaseChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Release => "release",
+            Self::Beta => "beta",
+        }
+    }
+
+    pub fn from_str_lossy(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "beta" | "prerelease" | "pre" => Self::Beta,
+            _ => Self::Release,
+        }
+    }
+}
+
+impl fmt::Display for ReleaseChannel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Truthful verification status for a release artifact.
+///
+/// Never report `Ed25519Signed` unless an explicit pinned public key and
+/// detached `.sig` have actually been verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationLevel {
+    Sha256Https,
+    Ed25519Signed,
+    #[default]
+    Unverified,
+}
+
+impl VerificationLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sha256Https => "SHA-256 verified (HTTPS)",
+            Self::Ed25519Signed => "Ed25519 signed",
+            Self::Unverified => "Unverified",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub sig_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReleaseInfo {
+    pub component: Component,
+    pub version: String,
+    pub tag: String,
+    #[serde(default)]
+    pub channel: ReleaseChannel,
+    #[serde(default)]
+    pub prerelease: bool,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    pub asset: ReleaseAsset,
+    #[serde(default)]
+    pub verification: VerificationLevel,
+    #[serde(default)]
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SupportedBuildSpec {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub build: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReleaseManifest {
+    pub schema: u32,
+    pub channel: ReleaseChannel,
+    pub base_url: Option<String>,
+    pub launcher: Option<ReleaseInfo>,
+    pub client: Option<ReleaseInfo>,
+    pub server: Option<ReleaseInfo>,
+    pub compat: Option<u32>,
+    pub default_master: Option<String>,
+    pub supported_builds: Vec<SupportedBuildSpec>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiscoveryResult {
+    pub launcher: Option<ReleaseInfo>,
+    #[serde(default)]
+    pub launcher_error: Option<String>,
+    pub client: Option<ReleaseInfo>,
+    #[serde(default)]
+    pub client_error: Option<String>,
+    pub server: Option<ReleaseInfo>,
+    #[serde(default)]
+    pub server_error: Option<String>,
+    pub compat: Option<u32>,
+    pub default_master: Option<String>,
+    pub supported_builds: Vec<SupportedBuildSpec>,
+    #[serde(default)]
+    pub manifest_error: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MasterServerEntry {
+    #[serde(default)]
+    pub ip: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub address: String,
+    #[serde(default)]
+    pub reachable: String,
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub mapname: String,
+    #[serde(default)]
+    pub gametype: String,
+    #[serde(default)]
+    pub clients: u32,
+    #[serde(default)]
+    pub humans: u32,
+    #[serde(default)]
+    pub maxclients: u32,
+    #[serde(default)]
+    pub pswrd: bool,
+    #[serde(default)]
+    pub gamename: String,
+    #[serde(default)]
+    pub r1_compat: Option<u32>,
+    #[serde(default, rename = "mod")]
+    pub is_mod: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MasterMetadata {
+    pub endpoint: String,
+    pub reachable: bool,
+    pub status: String,
+    #[serde(default)]
+    pub uptime_seconds: Option<f64>,
+    pub listed_servers: usize,
+    pub reachable_servers: usize,
+    #[serde(default)]
+    pub servers: Vec<MasterServerEntry>,
+    pub fetched_at_unix: u64,
+    #[serde(default)]
+    pub from_cache: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadStage {
+    Downloading,
+    Verifying,
+    Extracting,
+    Swapping,
+    Complete,
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadProgress {
+    pub component: Component,
+    pub filename: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub stage: DownloadStage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InstalledComponent {
+    pub version: String,
+    pub tag: String,
+    #[serde(default)]
+    pub channel: ReleaseChannel,
+    pub sha256: String,
+    #[serde(default)]
+    pub verification: VerificationLevel,
+    pub installed_at_unix: u64,
+    #[serde(default)]
+    pub key_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InstalledState {
+    #[serde(default)]
+    pub client: Option<InstalledComponent>,
+    #[serde(default)]
+    pub server: Option<InstalledComponent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VerificationReport {
+    pub component: Component,
+    pub ok: bool,
+    pub installed_version: Option<String>,
+    pub expected_sha256: Option<String>,
+    pub missing_files: Vec<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoUpdateDecision {
+    pub update_client: bool,
+    pub update_server: bool,
+}
+
+fn unix_timestamp_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn http_agent(timeout: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout(timeout)
+        .user_agent(USER_AGENT)
+        .build()
+}
+
+fn format_ureq_error(url: &str, err: ureq::Error) -> String {
+    match err {
+        ureq::Error::Status(404, _) => format!("Manifest or resource not found (HTTP 404): {url}"),
+        ureq::Error::Status(code @ (403 | 429), _) => {
+            format!("Access denied or rate limited (HTTP {code}): {url}")
+        }
+        ureq::Error::Status(code, resp) => {
+            format!("HTTP {code} ({}) for {url}", resp.status_text())
+        }
+        ureq::Error::Transport(t) => format!("Offline or unreachable ({t})"),
+    }
+}
+
+fn http_get_string(url: &str, timeout: Duration) -> Result<String> {
+    let resp = http_agent(timeout)
+        .get(url)
+        .set("Accept", "application/json, text/plain, */*")
+        .call()
+        .map_err(|e| ReleaseError::Http(format_ureq_error(url, e)))?;
+    resp.into_string()
+        .map_err(|e| ReleaseError::Http(format!("{url}: {e}")))
+}
+
+fn is_https_url(url: &str) -> bool {
+    url.trim_start().to_ascii_lowercase().starts_with("https://")
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Parses a `SHA256SUMS.txt` body into `(lowercase_hex_digest, filename)` pairs.
+pub fn parse_sha256sums(text: &str) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let Some(digest) = parts.next() else {
+            continue;
+        };
+        let Some(rest) = parts.next() else {
+            continue;
+        };
+        let digest = digest.trim();
+        if !is_valid_sha256_hex(digest) {
+            continue;
+        }
+        let filename = rest.trim().trim_start_matches('*').trim_start_matches("./");
+        if filename.is_empty() {
+            continue;
+        }
+        entries.push((digest.to_ascii_lowercase(), filename.to_string()));
+    }
+    entries
+}
+
+/// Resolves the R2 channel manifest URL from an optional base/manifest override.
+pub fn resolve_manifest_url(manifest_url: Option<&str>, channel: ReleaseChannel) -> String {
+    let raw = manifest_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_RELEASES_BASE_URL);
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.to_ascii_lowercase().ends_with(".json") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/channels/{}.json", channel.as_str())
+    }
+}
+
+fn url_origin(url: &str) -> Option<String> {
+    let scheme_end = url.find("://")?;
+    let after_scheme = &url[scheme_end + 3..];
+    let host_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+    Some(url[..scheme_end + 3 + host_end].to_string())
+}
+
+#[derive(Debug, Deserialize)]
+struct RawAsset {
+    name: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    sig_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawLauncherEntry {
+    version: String,
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    targets: std::collections::BTreeMap<String, RawAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawComponentEntry {
+    version: String,
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    notes: Option<String>,
+    asset: RawAsset,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawManifest {
+    #[serde(default = "default_schema_version")]
+    schema: u32,
+    #[serde(default)]
+    channel: ReleaseChannel,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    compat: Option<u32>,
+    #[serde(default)]
+    default_master: Option<String>,
+    #[serde(default)]
+    supported_builds: Vec<SupportedBuildSpec>,
+    #[serde(default)]
+    launcher: Option<RawLauncherEntry>,
+    #[serde(default)]
+    client: Option<RawComponentEntry>,
+    #[serde(default)]
+    server: Option<RawComponentEntry>,
+}
+
+fn default_schema_version() -> u32 {
+    2
+}
+
+fn resolve_raw_asset(raw: RawAsset, base_url: &str) -> Option<ReleaseAsset> {
+    let url = if let Some(abs) = raw.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        abs.to_string()
+    } else {
+        let rel = raw
+            .path
+            .as_deref()
+            .map(|s| s.trim().trim_start_matches('/'))
+            .filter(|s| !s.is_empty())?;
+        format!("{}/{}", base_url.trim_end_matches('/'), rel)
+    };
+
+    let sha256 = raw
+        .sha256
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| is_valid_sha256_hex(s));
+
+    Some(ReleaseAsset {
+        name: raw.name,
+        url,
+        size: raw.size,
+        sha256,
+        sig_url: raw.sig_url,
+    })
+}
+
+fn build_release_info(
+    component: Component,
+    entry: RawComponentEntry,
+    channel: ReleaseChannel,
+    base_url: &str,
+) -> Option<ReleaseInfo> {
+    let asset = resolve_raw_asset(entry.asset, base_url)?;
+    let verification = if asset.sha256.is_some() && is_https_url(&asset.url) {
+        VerificationLevel::Sha256Https
+    } else {
+        VerificationLevel::Unverified
+    };
+    let tag = entry.tag.unwrap_or_else(|| format!("v{}", entry.version));
+    Some(ReleaseInfo {
+        component,
+        version: entry.version,
+        tag,
+        channel,
+        prerelease: channel == ReleaseChannel::Beta,
+        published_at: entry.published_at,
+        notes: entry.notes,
+        asset,
+        verification,
+        source: "r2-manifest".to_string(),
+    })
+}
+
+/// Parses an R2 `schema: 2` manifest JSON payload, resolving relative asset paths
+/// against `base_url`, `manifest_url` origin, or [`DEFAULT_RELEASES_BASE_URL`].
+pub fn parse_manifest_json_with_url(
+    json_str: &str,
+    manifest_url: Option<&str>,
+) -> Result<ReleaseManifest> {
+    parse_manifest_for_target(json_str, manifest_url, current_platform_target())
+}
+
+/// Parses an R2 `schema: 2` manifest JSON payload using `DEFAULT_RELEASES_BASE_URL`
+/// as fallback origin when `base_url` is omitted.
+pub fn parse_manifest_json(json_str: &str) -> Result<ReleaseManifest> {
+    parse_manifest_json_with_url(json_str, None)
+}
+
+fn parse_manifest_for_target(
+    json_str: &str,
+    manifest_url: Option<&str>,
+    target: &str,
+) -> Result<ReleaseManifest> {
+    let raw: RawManifest =
+        serde_json::from_str(json_str).map_err(|e| ReleaseError::Json(e.to_string()))?;
+
+    let effective_base = raw
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .or_else(|| manifest_url.and_then(url_origin))
+        .unwrap_or_else(|| DEFAULT_RELEASES_BASE_URL.to_string());
+
+    let launcher = raw.launcher.and_then(|mut entry| {
+        let raw_asset = entry.targets.remove(target)?;
+        build_release_info(
+            Component::Launcher,
+            RawComponentEntry {
+                version: entry.version,
+                tag: entry.tag,
+                published_at: entry.published_at,
+                notes: entry.notes,
+                asset: raw_asset,
+            },
+            raw.channel,
+            &effective_base,
+        )
+    });
+
+    let client = raw
+        .client
+        .and_then(|entry| build_release_info(Component::Client, entry, raw.channel, &effective_base));
+
+    let server = raw
+        .server
+        .and_then(|entry| build_release_info(Component::Server, entry, raw.channel, &effective_base));
+
+    Ok(ReleaseManifest {
+        schema: raw.schema,
+        channel: raw.channel,
+        base_url: raw.base_url,
+        launcher,
+        client,
+        server,
+        compat: raw.compat,
+        default_master: raw.default_master,
+        supported_builds: raw.supported_builds,
+    })
+}
+
+/// Discovers launcher, client, and server releases from the Cloudflare R2
+/// channel manifest (`--manifest-url` / `R1XO_MANIFEST_URL` or
+/// `https://releases.imaginary.network/channels/{channel}.json`).
+/// Offline-safe: never panics if unreachable.
+pub fn discover_releases(manifest_url: Option<&str>, channel: ReleaseChannel) -> DiscoveryResult {
+    let mut out = DiscoveryResult::default();
+    let url = resolve_manifest_url(manifest_url, channel);
+
+    match http_get_string(&url, HTTP_TIMEOUT)
+        .and_then(|body| parse_manifest_json_with_url(&body, Some(&url)))
+    {
+        Ok(manifest) => {
+            out.launcher = manifest.launcher;
+            out.client = manifest.client;
+            out.server = manifest.server;
+            out.compat = manifest.compat;
+            out.default_master = manifest.default_master;
+            out.supported_builds = manifest.supported_builds;
+
+            if out.launcher.is_none() {
+                let msg = format!(
+                    "No launcher build listed for target '{}'",
+                    current_platform_target()
+                );
+                out.launcher_error = Some(msg.clone());
+                out.warnings.push(msg);
+            }
+            if out.client.is_none() {
+                let msg = format!("No {channel} client release listed in manifest");
+                out.client_error = Some(msg.clone());
+                out.warnings.push(msg);
+            }
+            if out.server.is_none() {
+                let msg = format!("No {channel} server release listed in manifest");
+                out.server_error = Some(msg.clone());
+                out.warnings.push(msg);
+            }
+        }
+        Err(err) => {
+            let msg = format!("Manifest fetch failed ({err})");
+            out.manifest_error = Some(msg.clone());
+            out.launcher_error = Some(msg.clone());
+            out.client_error = Some(msg.clone());
+            out.server_error = Some(msg.clone());
+            out.warnings.push(msg);
+        }
+    }
+
+    out
+}
+
+#[derive(Debug, Deserialize)]
+struct HealthResponse {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    uptime_seconds: Option<f64>,
+    #[serde(default)]
+    servers: Option<HealthServersCounts>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct HealthServersCounts {
+    #[serde(default)]
+    listed: usize,
+    #[serde(default)]
+    reachable: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct ServersApiResponse {
+    #[serde(default)]
+    servers: Vec<MasterServerEntry>,
+}
+
+fn master_http_candidates(master: &str) -> Vec<String> {
+    let trimmed = master.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return vec![trimmed.to_string()];
+    }
+
+    let (host, port) = match trimmed.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (h, Some(p)),
+        _ => (trimmed, None),
+    };
+
+    let mut urls = vec![format!("https://{host}")];
+    if port == Some("20810") {
+        urls.push(format!("http://{host}:20811"));
+    } else if let Some(p) = port {
+        urls.push(format!("http://{host}:{p}"));
+    } else {
+        urls.push(format!("http://{host}:20811"));
+    }
+    urls
+}
+
+fn master_cache_path(staging_root: &Path) -> PathBuf {
+    staging_root.join("metadata").join("master_cache.json")
+}
+
+/// Loads previously cached master metadata from `<staging>/metadata/master_cache.json`.
+pub fn load_cached_master_metadata(staging_root: &Path) -> Option<MasterMetadata> {
+    let path = master_cache_path(staging_root);
+    let data = fs::read_to_string(path).ok()?;
+    let mut meta: MasterMetadata = serde_json::from_str(&data).ok()?;
+    meta.from_cache = true;
+    Some(meta)
+}
+
+/// Fetches `GET /health` and `GET /api/v1/servers` from the configured master
+/// and caches the result in `<staging>/metadata/master_cache.json`.
+pub fn fetch_master_metadata(master: &str, staging_root: &Path) -> MasterMetadata {
+    let candidates = master_http_candidates(master);
+    let mut last_err = String::from("No master endpoint configured");
+
+    for base in &candidates {
+        let health_url = format!("{base}/health");
+        let servers_url = format!("{base}/api/v1/servers");
+
+        let health_res = http_get_string(&health_url, HTTP_TIMEOUT).and_then(|s| {
+            serde_json::from_str::<HealthResponse>(&s).map_err(|e| ReleaseError::Json(e.to_string()))
+        });
+
+        let servers_res = http_get_string(&servers_url, HTTP_TIMEOUT).and_then(|s| {
+            serde_json::from_str::<ServersApiResponse>(&s)
+                .map_err(|e| ReleaseError::Json(e.to_string()))
+        });
+
+        match (health_res, servers_res) {
+            (Ok(health), Ok(servers_resp)) => {
+                let counts = health.servers.unwrap_or_default();
+                let meta = MasterMetadata {
+                    endpoint: base.clone(),
+                    reachable: true,
+                    status: if health.status.is_empty() {
+                        "ok".to_string()
+                    } else {
+                        health.status
+                    },
+                    uptime_seconds: health.uptime_seconds,
+                    listed_servers: counts.listed.max(servers_resp.servers.len()),
+                    reachable_servers: counts.reachable,
+                    servers: servers_resp.servers,
+                    fetched_at_unix: unix_timestamp_now(),
+                    from_cache: false,
+                    error: None,
+                };
+                if let Some(parent) = master_cache_path(staging_root).parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if let Ok(json) = serde_json::to_string_pretty(&meta) {
+                    let _ = fs::write(master_cache_path(staging_root), json);
+                }
+                return meta;
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+
+    if let Some(mut cached) = load_cached_master_metadata(staging_root) {
+        cached.reachable = false;
+        cached.from_cache = true;
+        cached.error = Some(last_err);
+        return cached;
+    }
+
+    MasterMetadata {
+        endpoint: master.to_string(),
+        reachable: false,
+        status: "unreachable".to_string(),
+        uptime_seconds: None,
+        listed_servers: 0,
+        reachable_servers: 0,
+        servers: Vec::new(),
+        fetched_at_unix: unix_timestamp_now(),
+        from_cache: false,
+        error: Some(last_err),
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+/// Computes the lowercase hex SHA-256 of a file on disk using streaming reads.
+pub fn compute_file_sha256(path: &Path) -> Result<String> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_encode(&hasher.finalize()))
+}
+
+/// Verifies `actual` against `expected_sha256`, deleting `part_path` on mismatch.
+pub fn verify_digest_or_delete_part(
+    part_path: &Path,
+    actual: &str,
+    expected_sha256: Option<&str>,
+) -> Result<()> {
+    if let Some(expected) = expected_sha256 {
+        let expected_norm = expected.trim().to_ascii_lowercase();
+        if actual != expected_norm {
+            let _ = fs::remove_file(part_path);
+            return Err(ReleaseError::VerificationFailed {
+                expected: expected_norm,
+                actual: actual.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Streams a download to `<part_path>`, verifies `expected_sha256` if provided,
+/// and deletes `<part_path>` on mismatch.
+pub fn stream_download_and_verify<F>(
+    url: &str,
+    part_path: &Path,
+    component: Component,
+    filename: &str,
+    expected_sha256: Option<&str>,
+    mut on_progress: F,
+) -> Result<String>
+where
+    F: FnMut(DownloadProgress),
+{
+    if let Some(parent) = part_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let resp = http_agent(DOWNLOAD_TIMEOUT)
+        .get(url)
+        .call()
+        .map_err(|e| ReleaseError::Http(format!("{url}: {e}")))?;
+
+    let total_bytes = resp
+        .header("content-length")
+        .and_then(|v| v.parse::<u64>().ok());
+
+    let mut reader = resp.into_reader();
+    let mut out = File::create(part_path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut downloaded = 0u64;
+
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                drop(out);
+                let _ = fs::remove_file(part_path);
+                return Err(ReleaseError::Io(e));
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        if let Err(e) = out.write_all(&buf[..n]) {
+            drop(out);
+            let _ = fs::remove_file(part_path);
+            return Err(ReleaseError::Io(e));
+        }
+        hasher.update(&buf[..n]);
+        downloaded += n as u64;
+        on_progress(DownloadProgress {
+            component,
+            filename: filename.to_string(),
+            downloaded_bytes: downloaded,
+            total_bytes,
+            stage: DownloadStage::Downloading,
+        });
+    }
+    out.flush()?;
+    drop(out);
+
+    on_progress(DownloadProgress {
+        component,
+        filename: filename.to_string(),
+        downloaded_bytes: downloaded,
+        total_bytes,
+        stage: DownloadStage::Verifying,
+    });
+
+    let actual = hex_encode(&hasher.finalize());
+    verify_digest_or_delete_part(part_path, &actual, expected_sha256)?;
+
+    Ok(actual)
+}
+
+/// Extracts a ZIP archive safely into `dest_dir`, rejecting any zip-slip path
+/// traversal (`..`, absolute paths, or Windows prefixes).
+pub fn extract_zip_safe(archive_path: &Path, dest_dir: &Path) -> Result<Vec<String>> {
+    let file = File::open(archive_path)?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| ReleaseError::Zip(e.to_string()))?;
+
+    if dest_dir.exists() {
+        fs::remove_dir_all(dest_dir)?;
+    }
+    fs::create_dir_all(dest_dir)?;
+
+    let mut extracted_files = Vec::new();
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| ReleaseError::Zip(e.to_string()))?;
+
+        let raw_name = entry.name().to_string();
+        let rel_path = entry
+            .enclosed_name()
+            .ok_or_else(|| ReleaseError::InvalidArchivePath(raw_name.clone()))?;
+
+        if rel_path.components().any(|c| {
+            matches!(
+                c,
+                PathComponent::ParentDir | PathComponent::RootDir | PathComponent::Prefix(_)
+            )
+        }) {
+            return Err(ReleaseError::InvalidArchivePath(raw_name));
+        }
+
+        let target_path = dest_dir.join(&rel_path);
+        if entry.is_dir() {
+            fs::create_dir_all(&target_path)?;
+        } else {
+            if let Some(parent) = target_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut outfile = File::create(&target_path)?;
+            io::copy(&mut entry, &mut outfile)?;
+            extracted_files.push(rel_path.to_string_lossy().replace('\\', "/"));
+        }
+    }
+
+    Ok(extracted_files)
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &dst_path)?;
+        } else {
+            fs::copy(entry.path(), dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn preserve_user_state(existing_dir: &Path, new_dir: &Path) -> io::Result<()> {
+    for rel in PRESERVED_RELATIVE_PATHS {
+        let src = existing_dir.join(rel);
+        if !src.exists() {
+            continue;
+        }
+        let dst = new_dir.join(rel);
+        if dst.exists() {
+            if dst.is_dir() {
+                fs::remove_dir_all(&dst)?;
+            } else {
+                fs::remove_file(&dst)?;
+            }
+        }
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if src.is_dir() {
+            copy_dir_recursive(&src, &dst)?;
+        } else {
+            fs::copy(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
+/// Atomically swaps `unpack_dir` into `target_dir` while preserving user/runtime state.
+pub fn atomic_swap_component_dir(unpack_dir: &Path, target_dir: &Path) -> Result<()> {
+    if let Some(parent) = target_dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    if target_dir.exists() {
+        preserve_user_state(target_dir, unpack_dir)?;
+
+        let backup_dir = target_dir.with_extension("bak");
+        if backup_dir.exists() {
+            fs::remove_dir_all(&backup_dir)?;
+        }
+
+        fs::rename(target_dir, &backup_dir)?;
+        if let Err(err) = fs::rename(unpack_dir, target_dir) {
+            let _ = fs::rename(&backup_dir, target_dir);
+            return Err(ReleaseError::Io(err));
+        }
+        let _ = fs::remove_dir_all(&backup_dir);
+    } else {
+        fs::rename(unpack_dir, target_dir)?;
+    }
+
+    Ok(())
+}
+
+fn installed_json_path(staging_root: &Path) -> PathBuf {
+    staging_root.join("metadata").join("installed.json")
+}
+
+/// Loads `<staging>/metadata/installed.json`. Returns default if missing or unreadable.
+pub fn load_installed_state(staging_root: &Path) -> InstalledState {
+    let path = installed_json_path(staging_root);
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Persists `<staging>/metadata/installed.json`.
+pub fn save_installed_state(staging_root: &Path, state: &InstalledState) -> Result<()> {
+    let path = installed_json_path(staging_root);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json =
+        serde_json::to_string_pretty(state).map_err(|e| ReleaseError::Json(e.to_string()))?;
+    let tmp_path = path.with_extension("json.tmp");
+    fs::write(&tmp_path, json)?;
+    if path.exists() {
+        fs::remove_file(&path)?;
+    }
+    fs::rename(tmp_path, path)?;
+    Ok(())
+}
+
+fn sanitize_asset_filename(name: &str) -> &str {
+    Path::new(name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("release.zip")
+}
+
+/// Downloads and SHA-256-verifies a launcher update zip into
+/// `<staging>/downloads/<filename>` without overwriting the running binary.
+pub fn download_launcher_update<F>(
+    staging_root: &Path,
+    release: &ReleaseInfo,
+    mut on_progress: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(DownloadProgress),
+{
+    let expected = release
+        .asset
+        .sha256
+        .as_deref()
+        .filter(|s| is_valid_sha256_hex(s))
+        .ok_or_else(|| ReleaseError::MissingDigest(release.asset.name.clone()))?;
+
+    let safe_name = sanitize_asset_filename(&release.asset.name);
+    let downloads_dir = staging_root.join("downloads");
+    let part_path = downloads_dir.join(format!("{safe_name}.part"));
+    let final_path = downloads_dir.join(safe_name);
+
+    stream_download_and_verify(
+        &release.asset.url,
+        &part_path,
+        Component::Launcher,
+        safe_name,
+        Some(expected),
+        &mut on_progress,
+    )?;
+
+    if final_path.exists() {
+        fs::remove_file(&final_path)?;
+    }
+    fs::rename(&part_path, &final_path)?;
+
+    on_progress(DownloadProgress {
+        component: Component::Launcher,
+        filename: safe_name.to_string(),
+        downloaded_bytes: release.asset.size.unwrap_or(0),
+        total_bytes: release.asset.size,
+        stage: DownloadStage::Complete,
+    });
+
+    Ok(final_path)
+}
+
+/// Downloads, SHA-256 verifies, safely extracts, and atomically stages a release.
+pub fn download_verify_and_stage<F>(
+    staging_root: &Path,
+    release: &ReleaseInfo,
+    is_process_running: bool,
+    mut on_progress: F,
+) -> Result<InstalledComponent>
+where
+    F: FnMut(DownloadProgress),
+{
+    if is_process_running {
+        return Err(ReleaseError::ProcessRunning(release.component));
+    }
+    if release.component == Component::Launcher {
+        return Err(ReleaseError::NotFound(
+            "Use download_launcher_update for launcher self-updates".to_string(),
+        ));
+    }
+
+    let safe_name = sanitize_asset_filename(&release.asset.name);
+    let downloads_dir = staging_root.join("downloads");
+    let part_path = downloads_dir.join(format!("{safe_name}.part"));
+    let unpack_dir = downloads_dir.join(format!("unpack_{}", release.component));
+    let target_dir = staging_root.join(release.component.as_str());
+
+    let actual_sha256 = stream_download_and_verify(
+        &release.asset.url,
+        &part_path,
+        release.component,
+        safe_name,
+        release.asset.sha256.as_deref(),
+        &mut on_progress,
+    )?;
+
+    on_progress(DownloadProgress {
+        component: release.component,
+        filename: safe_name.to_string(),
+        downloaded_bytes: release.asset.size.unwrap_or(0),
+        total_bytes: release.asset.size,
+        stage: DownloadStage::Extracting,
+    });
+
+    let extracted_files = extract_zip_safe(&part_path, &unpack_dir)?;
+    let _ = fs::remove_file(&part_path);
+
+    on_progress(DownloadProgress {
+        component: release.component,
+        filename: safe_name.to_string(),
+        downloaded_bytes: release.asset.size.unwrap_or(0),
+        total_bytes: release.asset.size,
+        stage: DownloadStage::Swapping,
+    });
+
+    atomic_swap_component_dir(&unpack_dir, &target_dir)?;
+
+    let key_files = extracted_files.into_iter().take(16).collect();
+    let installed = InstalledComponent {
+        version: release.version.clone(),
+        tag: release.tag.clone(),
+        channel: release.channel,
+        sha256: actual_sha256,
+        verification: if release.asset.sha256.is_some() {
+            release.verification
+        } else {
+            VerificationLevel::Unverified
+        },
+        installed_at_unix: unix_timestamp_now(),
+        key_files,
+    };
+
+    let mut state = load_installed_state(staging_root);
+    match release.component {
+        Component::Client => state.client = Some(installed.clone()),
+        Component::Server => state.server = Some(installed.clone()),
+        Component::Launcher => {}
+    }
+    save_installed_state(staging_root, &state)?;
+
+    on_progress(DownloadProgress {
+        component: release.component,
+        filename: safe_name.to_string(),
+        downloaded_bytes: release.asset.size.unwrap_or(0),
+        total_bytes: release.asset.size,
+        stage: DownloadStage::Complete,
+    });
+
+    Ok(installed)
+}
+
+/// Re-checks `<staging>/metadata/installed.json` and key staged files on disk.
+pub fn verify_installed(staging_root: &Path, component: Component) -> VerificationReport {
+    if component == Component::Launcher {
+        return VerificationReport {
+            component,
+            ok: true,
+            installed_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            expected_sha256: None,
+            missing_files: Vec::new(),
+            message: format!("launcher {} running", env!("CARGO_PKG_VERSION")),
+        };
+    }
+
+    let state = load_installed_state(staging_root);
+    let entry = match component {
+        Component::Client => state.client,
+        Component::Server => state.server,
+        Component::Launcher => None,
+    };
+
+    let Some(installed) = entry else {
+        return VerificationReport {
+            component,
+            ok: false,
+            installed_version: None,
+            expected_sha256: None,
+            missing_files: Vec::new(),
+            message: format!("No installed {component} metadata found"),
+        };
+    };
+
+    let comp_dir = staging_root.join(component.as_str());
+    if !comp_dir.is_dir() {
+        return VerificationReport {
+            component,
+            ok: false,
+            installed_version: Some(installed.version),
+            expected_sha256: Some(installed.sha256),
+            missing_files: installed.key_files,
+            message: format!("Staged directory missing: {}", comp_dir.display()),
+        };
+    }
+
+    let missing_files: Vec<String> = installed
+        .key_files
+        .iter()
+        .filter(|rel| !comp_dir.join(rel).exists())
+        .cloned()
+        .collect();
+
+    if !missing_files.is_empty() {
+        return VerificationReport {
+            component,
+            ok: false,
+            installed_version: Some(installed.version),
+            expected_sha256: Some(installed.sha256),
+            missing_files: missing_files.clone(),
+            message: format!("{} staged file(s) missing", missing_files.len()),
+        };
+    }
+
+    VerificationReport {
+        component,
+        ok: true,
+        installed_version: Some(installed.version.clone()),
+        expected_sha256: Some(installed.sha256),
+        missing_files: Vec::new(),
+        message: format!("{component} {} verified on disk", installed.version),
+    }
+}
+
+/// Evaluates whether client/server should auto-update given user prefs and overrides.
+pub fn evaluate_auto_update(
+    auto_update_client: bool,
+    auto_update_server: bool,
+    no_auto_update_override: bool,
+    installed: &InstalledState,
+    discovered: &DiscoveryResult,
+) -> AutoUpdateDecision {
+    if no_auto_update_override {
+        return AutoUpdateDecision {
+            update_client: false,
+            update_server: false,
+        };
+    }
+
+    let needs_update = |cur: Option<&InstalledComponent>, remote: Option<&ReleaseInfo>| -> bool {
+        match (cur, remote) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(c), Some(r)) => c.version != r.version || c.tag != r.tag,
+        }
+    };
+
+    AutoUpdateDecision {
+        update_client: auto_update_client
+            && needs_update(installed.client.as_ref(), discovered.client.as_ref()),
+        update_server: auto_update_server
+            && needs_update(installed.server.as_ref(), discovered.server.as_ref()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "r1xo_releases_test_{}_{}_{}",
+            name,
+            std::process::id(),
+            unix_timestamp_now()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_parse_sha256sums() {
+        let input = "\
+# comment line
+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  ./r1xo-client.zip
+FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210 *r1xo-server.zip
+short_bad_hash  ignored.zip
+";
+        let parsed = parse_sha256sums(input);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0],
+            (
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+                "r1xo-client.zip".to_string()
+            )
+        );
+        assert_eq!(
+            parsed[1],
+            (
+                "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_string(),
+                "r1xo-server.zip".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn test_resolve_manifest_url() {
+        assert_eq!(
+            resolve_manifest_url(None, ReleaseChannel::Release),
+            "https://releases.imaginary.network/channels/release.json"
+        );
+        assert_eq!(
+            resolve_manifest_url(Some("https://cdn.example.com/"), ReleaseChannel::Beta),
+            "https://cdn.example.com/channels/beta.json"
+        );
+        assert_eq!(
+            resolve_manifest_url(
+                Some("https://cdn.example.com/custom.json"),
+                ReleaseChannel::Release
+            ),
+            "https://cdn.example.com/custom.json"
+        );
+    }
+
+    #[test]
+    fn test_parse_r2_schema2_manifest_and_target_selection() {
+        let json = r#"{
+            "schema": 2,
+            "channel": "release",
+            "base_url": "https://releases.imaginary.network",
+            "compat": 1,
+            "default_master": "master.imaginary.network:20810",
+            "supported_builds": [{"name": "CoDOL 3.19", "build": "1649370"}],
+            "launcher": {
+                "version": "0.5.0",
+                "published_at": "2026-12-07T00:00:00Z",
+                "notes": "Launcher update",
+                "targets": {
+                    "windows-x86_64": {
+                        "name": "r1xo-launcher-0.5.0-windows-x86_64.zip",
+                        "path": "launcher/0.5.0/r1xo-launcher-0.5.0-windows-x86_64.zip",
+                        "size": 2048092,
+                        "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+                    },
+                    "windows-x86": {
+                        "name": "r1xo-launcher-0.5.0-windows-x86.zip",
+                        "path": "launcher/0.5.0/r1xo-launcher-0.5.0-windows-x86.zip",
+                        "size": 1755046,
+                        "sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+                    }
+                }
+            },
+            "client": {
+                "version": "0.5.1",
+                "asset": {
+                    "name": "r1xo-client-0.5.1.zip",
+                    "path": "client/0.5.1/r1xo-client-0.5.1.zip",
+                    "size": 31296672,
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                }
+            },
+            "server": {
+                "version": "0.5.2",
+                "asset": {
+                    "name": "r1xo-server-0.5.2.zip",
+                    "url": "https://mirror.example.com/r1xo-server-0.5.2.zip",
+                    "size": 10972971,
+                    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                }
+            }
+        }"#;
+
+        let manifest = parse_manifest_for_target(json, None, "windows-x86").expect("valid manifest");
+        assert_eq!(manifest.schema, 2);
+        assert_eq!(manifest.compat, Some(1));
+        assert_eq!(
+            manifest.default_master.as_deref(),
+            Some("master.imaginary.network:20810")
+        );
+        assert_eq!(manifest.supported_builds.len(), 1);
+
+        let launcher = manifest.launcher.expect("launcher entry");
+        assert_eq!(launcher.version, "0.5.0");
+        assert_eq!(
+            launcher.asset.url,
+            "https://releases.imaginary.network/launcher/0.5.0/r1xo-launcher-0.5.0-windows-x86.zip"
+        );
+        assert_eq!(launcher.verification, VerificationLevel::Sha256Https);
+
+        let client = manifest.client.expect("client entry");
+        assert_eq!(client.version, "0.5.1");
+        assert_eq!(
+            client.asset.url,
+            "https://releases.imaginary.network/client/0.5.1/r1xo-client-0.5.1.zip"
+        );
+        assert_eq!(client.verification, VerificationLevel::Sha256Https);
+
+        let server = manifest.server.expect("server entry");
+        assert_eq!(server.version, "0.5.2");
+        assert_eq!(
+            server.asset.url,
+            "https://mirror.example.com/r1xo-server-0.5.2.zip"
+        );
+        assert_eq!(server.verification, VerificationLevel::Sha256Https);
+    }
+
+    #[test]
+    fn test_parse_manifest_origin_fallback_when_base_url_omitted() {
+        let json = r#"{
+            "schema": 2,
+            "channel": "beta",
+            "client": {
+                "version": "0.6.0-beta.1",
+                "asset": {
+                    "name": "r1xo-client-0.6.0-beta.1.zip",
+                    "path": "/client/0.6.0-beta.1/r1xo-client-0.6.0-beta.1.zip",
+                    "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+            }
+        }"#;
+        let manifest = parse_manifest_json_with_url(
+            json,
+            Some("https://staging.example.org/channels/beta.json"),
+        )
+        .expect("valid manifest");
+        let client = manifest.client.expect("client");
+        assert_eq!(
+            client.asset.url,
+            "https://staging.example.org/client/0.6.0-beta.1/r1xo-client-0.6.0-beta.1.zip"
+        );
+        assert!(client.prerelease);
+    }
+
+    #[test]
+    fn test_zip_slip_rejection() {
+        let root = temp_test_dir("zip_slip");
+        let zip_path = root.join("evil.zip");
+        let unpack_dir = root.join("unpack");
+
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("../escaped.txt", opts).unwrap();
+            zw.write_all(b"pwned").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let res = extract_zip_safe(&zip_path, &unpack_dir);
+        assert!(matches!(res, Err(ReleaseError::InvalidArchivePath(_))));
+        assert!(!root.join("escaped.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_sha256_mismatch_rejection_and_cleanup() {
+        let root = temp_test_dir("sha_mismatch");
+        let part_path = root.join("sample.zip.part");
+        fs::write(&part_path, b"hello world").unwrap();
+        let actual = compute_file_sha256(&part_path).unwrap();
+        assert_eq!(
+            actual,
+            "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+        );
+
+        let res = verify_digest_or_delete_part(
+            &part_path,
+            &actual,
+            Some("0000000000000000000000000000000000000000000000000000000000000000"),
+        );
+        assert!(matches!(res, Err(ReleaseError::VerificationFailed { .. })));
+        assert!(!part_path.exists(), ".part file must be deleted on mismatch");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_atomic_swap_preserves_user_state() {
+        let root = temp_test_dir("atomic_swap");
+        let target = root.join("client");
+        let unpack = root.join("unpack_client");
+
+        fs::create_dir_all(target.join("profiles")).unwrap();
+        fs::create_dir_all(target.join("backend/state")).unwrap();
+        fs::create_dir_all(target.join("build")).unwrap();
+        fs::write(target.join("r1xo.ini"), b"[r1xo]\nname=User\n").unwrap();
+        fs::write(target.join("profiles/default.ini"), b"fov=90\n").unwrap();
+        fs::write(target.join("backend/state/tokens.json"), b"{}").unwrap();
+        fs::write(target.join("build/profiles319.sqlite3"), b"sqlite").unwrap();
+        fs::write(target.join("old_bin.dll"), b"old").unwrap();
+
+        fs::create_dir_all(&unpack).unwrap();
+        fs::write(unpack.join("r1xo.ini"), b"[r1xo]\nname=Default\n").unwrap();
+        fs::write(unpack.join("new_bin.dll"), b"new").unwrap();
+
+        atomic_swap_component_dir(&unpack, &target).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(target.join("r1xo.ini")).unwrap(),
+            "[r1xo]\nname=User\n"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("profiles/default.ini")).unwrap(),
+            "fov=90\n"
+        );
+        assert!(target.join("backend/state/tokens.json").exists());
+        assert!(target.join("build/profiles319.sqlite3").exists());
+        assert!(target.join("new_bin.dll").exists());
+        assert!(!target.join("old_bin.dll").exists());
+        assert!(!unpack.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_verify_installed_and_auto_update_policy() {
+        let root = temp_test_dir("verify_installed");
+        fs::create_dir_all(root.join("client")).unwrap();
+        fs::write(root.join("client/r1xo.dll"), b"dll").unwrap();
+
+        let state = InstalledState {
+            client: Some(InstalledComponent {
+                version: "1.0.0".to_string(),
+                tag: "v1.0.0".to_string(),
+                channel: ReleaseChannel::Release,
+                sha256: "abc".to_string(),
+                verification: VerificationLevel::Sha256Https,
+                installed_at_unix: 1,
+                key_files: vec!["r1xo.dll".to_string()],
+            }),
+            server: None,
+        };
+        save_installed_state(&root, &state).unwrap();
+
+        let ok_report = verify_installed(&root, Component::Client);
+        assert!(ok_report.ok);
+
+        let discovered = DiscoveryResult {
+            client: Some(ReleaseInfo {
+                component: Component::Client,
+                version: "1.1.0".to_string(),
+                tag: "v1.1.0".to_string(),
+                channel: ReleaseChannel::Release,
+                prerelease: false,
+                published_at: None,
+                notes: None,
+                asset: ReleaseAsset {
+                    name: "r1xo-client.zip".to_string(),
+                    url: "https://example.com/c.zip".to_string(),
+                    size: None,
+                    sha256: None,
+                    sig_url: None,
+                },
+                verification: VerificationLevel::Sha256Https,
+                source: "r2-manifest".to_string(),
+            }),
+            ..Default::default()
+        };
+
+        let d1 = evaluate_auto_update(true, false, false, &state, &discovered);
+        assert_eq!(
+            d1,
+            AutoUpdateDecision {
+                update_client: true,
+                update_server: false
+            }
+        );
+
+        let d2 = evaluate_auto_update(true, true, true, &state, &discovered);
+        assert_eq!(
+            d2,
+            AutoUpdateDecision {
+                update_client: false,
+                update_server: false
+            }
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_atomic_swap_stages_flat_archive_directly() {
+        let root = temp_test_dir("flat_zip");
+        let zip_path = root.join("flat.zip");
+        let unpack = root.join("unpack_server");
+        let target = root.join("server");
+
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("codoMP_319.exe", opts).unwrap();
+            zw.write_all(b"exe").unwrap();
+            zw.start_file("server/config/server.cfg", opts).unwrap();
+            zw.write_all(b"cfg").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let files = extract_zip_safe(&zip_path, &unpack).unwrap();
+        atomic_swap_component_dir(&unpack, &target).unwrap();
+
+        assert!(target.join("codoMP_319.exe").is_file());
+        assert!(target.join("server/config/server.cfg").is_file());
+        assert!(!unpack.exists());
+        assert_eq!(files, vec!["codoMP_319.exe", "server/config/server.cfg"]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

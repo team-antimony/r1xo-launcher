@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>r1xo launcher</title>
+  <link rel="stylesheet" href="style.css" />
+  <style id="theme-vars"></style>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="app-header">
+      <div class="brand">
+        <span class="wordmark" aria-label="R1XO">R<span class="wordmark-accent">1</span>XO</span>
+        <div class="brand-meta">
+          <span id="hdr-version" class="brand-version">0.5.0</span>
+          <span class="brand-sub">Call of Duty Online</span>
+        </div>
+      </div>
+      <nav class="tab-bar" role="tablist" aria-label="Launcher views">
+        <button type="button" class="tab-btn active" data-tab="play" role="tab" aria-selected="true">Play</button>
+        <button type="button" class="tab-btn" data-tab="releases" role="tab" aria-selected="false">
+          Releases<span id="upd-dot" class="upd-dot hidden" title="Update available"></span>
+        </button>
+        <button type="button" class="tab-btn" data-tab="settings" role="tab" aria-selected="false">Settings</button>
+      </nav>
+    </header>
+
+    <main class="app-main">
+      <!-- PLAY VIEW -->
+      <section id="view-play" class="view active" role="tabpanel">
+        <div class="card">
+          <div class="field-group">
+            <label class="eyebrow" for="profile-select">Profile</label>
+            <div id="profile-select-row" class="row-gap">
+              <select id="profile-select" class="input"></select>
+              <button type="button" id="btn-new-profile" class="btn btn-outline btn-sm">+ New</button>
+            </div>
+            <div id="profile-new-row" class="row-gap hidden">
+              <input type="text" id="new-profile-input" class="input" maxlength="47" placeholder="New profile name" />
+              <button type="button" id="btn-save-profile" class="btn btn-primary btn-sm">Save</button>
+              <button type="button" id="btn-cancel-profile" class="btn btn-outline btn-sm">Cancel</button>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label class="eyebrow" for="player-name">Player Name</label>
+            <input type="text" id="player-name" class="input" maxlength="31" placeholder="player" />
+          </div>
+
+          <div class="field-group">
+            <div class="row-between">
+              <label class="eyebrow" for="game-dir">Game Directory</label>
+              <span id="detect-badge" class="badge badge-warn">
+                <span class="dot"></span>
+                <span id="detect-text">Checking...</span>
+              </span>
+            </div>
+            <div class="row-gap">
+              <input type="text" id="game-dir" class="input mono" placeholder="Select your retail 3.19.26.22 folder" />
+              <button type="button" id="btn-browse-game" class="btn btn-outline btn-sm">Browse…</button>
+              <button type="button" id="btn-recheck-game" class="btn btn-ghost btn-sm" title="Re-check executable">Re-check</button>
+            </div>
+          </div>
+
+          <div class="checks-row">
+            <label class="check-label">
+              <input type="checkbox" id="skip-intro" />
+              <span>Skip intro videos</span>
+            </label>
+            <label class="check-label">
+              <input type="checkbox" id="close-on-launch" />
+              <span>Close after launch</span>
+            </label>
+          </div>
+
+          <div class="video-grid">
+            <div class="field-group">
+              <label class="eyebrow" for="video-res">Resolution</label>
+              <select id="video-res" class="input">
+                <option value="">Game default</option>
+                <option value="1920x1080">1920x1080</option>
+                <option value="2560x1440">2560x1440</option>
+                <option value="3840x2160">3840x2160</option>
+                <option value="1600x900">1600x900</option>
+                <option value="1280x720">1280x720</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label class="eyebrow" for="video-mode">Window Mode</label>
+              <select id="video-mode" class="input">
+                <option value="">Game default</option>
+                <option value="fullscreen">Fullscreen</option>
+                <option value="borderless">Borderless</option>
+                <option value="windowed">Windowed</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label class="eyebrow" for="video-refresh">Refresh Rate</label>
+              <select id="video-refresh" class="input">
+                <option value="">Game default</option>
+                <option value="60">60 Hz</option>
+                <option value="120">120 Hz</option>
+                <option value="144">144 Hz</option>
+                <option value="165">165 Hz</option>
+                <option value="240">240 Hz</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="cta-row">
+            <button type="button" id="btn-play" class="btn btn-primary btn-cta">PLAY CLIENT</button>
+            <button type="button" id="btn-host" class="btn btn-outline">HOST SERVER</button>
+          </div>
+
+          <details id="log-details" class="log-details">
+            <summary class="status-bar">
+              <span class="status-left">
+                <span id="status-dot" class="status-dot"></span>
+                <span id="status-text" class="status-text">Ready</span>
+              </span>
+              <span class="log-toggle">Log</span>
+            </summary>
+            <div id="log-output" class="log-box mono" aria-live="polite"></div>
+          </details>
+        </div>
+      </section>
+
+      <!-- RELEASES VIEW (Simplified) -->
+      <section id="view-releases" class="view" role="tabpanel">
+        <div class="card">
+          <div class="row-between section-head">
+            <span class="section-title">Releases</span>
+            <button type="button" id="btn-check-updates" class="btn btn-outline btn-sm">Check Updates</button>
+          </div>
+
+          <div class="release-row">
+            <div class="release-info">
+              <div class="row-gap">
+                <strong class="release-name">r1xo Launcher</strong>
+                <span id="rel-launcher-badge" class="badge badge-blue hidden"></span>
+              </div>
+              <div id="rel-launcher-meta" class="release-meta mono">Installed: 0.5.0 | Latest: checking…</div>
+              <div id="rel-launcher-error" class="release-error hidden"></div>
+              <progress id="rel-launcher-prog" class="progress hidden" value="0" max="100"></progress>
+            </div>
+            <div class="release-actions">
+              <button type="button" id="btn-install-launcher" class="btn btn-primary btn-sm">Download</button>
+            </div>
+          </div>
+
+          <div class="release-row">
+            <div class="release-info">
+              <div class="row-gap">
+                <strong class="release-name">r1xo Client</strong>
+                <span id="rel-client-badge" class="badge badge-blue hidden"></span>
+              </div>
+              <div id="rel-client-meta" class="release-meta mono">Installed: none | Latest: checking…</div>
+              <div id="rel-client-error" class="release-error hidden"></div>
+              <div id="rel-client-verify" class="release-verify hidden"></div>
+              <progress id="rel-client-prog" class="progress hidden" value="0" max="100"></progress>
+            </div>
+            <div class="release-actions">
+              <button type="button" id="btn-install-client" class="btn btn-primary btn-sm">Download</button>
+              <button type="button" id="btn-verify-client" class="btn btn-ghost btn-sm">Verify</button>
+            </div>
+          </div>
+
+          <div class="release-row">
+            <div class="release-info">
+              <div class="row-gap">
+                <strong class="release-name">r1xo Dedicated Server</strong>
+                <span id="rel-server-badge" class="badge badge-blue hidden"></span>
+              </div>
+              <div id="rel-server-meta" class="release-meta mono">Installed: none | Latest: checking…</div>
+              <div id="rel-server-error" class="release-error hidden"></div>
+              <div id="rel-server-verify" class="release-verify hidden"></div>
+              <progress id="rel-server-prog" class="progress hidden" value="0" max="100"></progress>
+            </div>
+            <div class="release-actions">
+              <button type="button" id="btn-install-server" class="btn btn-primary btn-sm">Download</button>
+              <button type="button" id="btn-verify-server" class="btn btn-ghost btn-sm">Verify</button>
+            </div>
+          </div>
+
+          <div class="master-line">
+            <span id="master-status" class="mono">Master: checking…</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- SETTINGS VIEW -->
+      <section id="view-settings" class="view" role="tabpanel">
+        <div class="card">
+          <div class="section-head"><span class="section-title">Gameplay &amp; Network</span></div>
+          <div class="settings-grid">
+            <label class="eyebrow" for="cfg-server">Match Server</label>
+            <input type="text" id="cfg-server" class="input" placeholder="auto" />
+
+            <label class="eyebrow" for="cfg-master">Master Server</label>
+            <input type="text" id="cfg-master" class="input mono" placeholder="master.imaginary.network:20810" />
+
+            <label class="eyebrow" for="cfg-args">Game Arguments</label>
+            <input type="text" id="cfg-args" class="input mono" placeholder="+set ..." />
+
+            <label class="eyebrow" for="cfg-lang">Localization</label>
+            <select id="cfg-lang" class="input">
+              <option value="">English / Default</option>
+              <option value="zh_cn">Chinese (Original)</option>
+            </select>
+
+            <label class="eyebrow" for="cfg-ui-theme">In-Game Theme</label>
+            <select id="cfg-ui-theme" class="input">
+              <option value="">Game default</option>
+              <option value="0">CODO</option>
+              <option value="1">ESport</option>
+              <option value="2">SDP</option>
+              <option value="3">Dystopic</option>
+              <option value="4">Battle City</option>
+              <option value="5">Space Station</option>
+            </select>
+
+            <span class="eyebrow">Client Options</span>
+            <div class="checks-wrap">
+              <label class="check-label"><input type="checkbox" id="cfg-hide-unsupported" /><span>Hide unsupported menus</span></label>
+              <label class="check-label"><input type="checkbox" id="cfg-input-raw" /><span>Raw mouse input</span></label>
+              <label class="check-label"><input type="checkbox" id="cfg-input-gamepad" /><span>Gamepad support</span></label>
+              <label class="check-label"><input type="checkbox" id="cfg-disable-cef" /><span>Disable embedded browser (CEF)</span></label>
+            </div>
+          </div>
+
+          <div class="section-head space-top"><span class="section-title">Integrations</span></div>
+          <div class="settings-grid">
+            <label class="eyebrow" for="cfg-steam">Steam</label>
+            <select id="cfg-steam" class="input">
+              <option value="auto">Auto</option>
+              <option value="1">Enabled</option>
+              <option value="0">Disabled</option>
+            </select>
+
+            <label class="eyebrow" for="cfg-steam-app-id">Steam App ID</label>
+            <input type="text" id="cfg-steam-app-id" class="input mono" placeholder="e.g. 480" />
+
+            <span class="eyebrow">Steam Friends</span>
+            <div class="checks-wrap">
+              <label class="check-label"><input type="checkbox" id="cfg-steam-tcls" /><span>Unlock Friends panel</span></label>
+            </div>
+
+            <span class="eyebrow">Discord</span>
+            <div class="checks-wrap">
+              <label class="check-label"><input type="checkbox" id="cfg-discord" /><span>Discord Rich Presence</span></label>
+              <label class="check-label"><input type="checkbox" id="cfg-discord-invite" /><span>Party / Join invites</span></label>
+            </div>
+          </div>
+
+          <div class="section-head space-top"><span class="section-title">Updates</span></div>
+          <div class="settings-grid">
+            <label class="eyebrow" for="cfg-channel">Channel</label>
+            <select id="cfg-channel" class="input">
+              <option value="release">release</option>
+              <option value="beta">beta</option>
+            </select>
+
+            <span class="eyebrow">Auto-Update</span>
+            <div class="checks-row">
+              <label class="check-label"><input type="checkbox" id="cfg-auto-client" /><span>Client</span></label>
+              <label class="check-label"><input type="checkbox" id="cfg-auto-server" /><span>Server</span></label>
+            </div>
+          </div>
+
+          <div class="section-head space-top"><span class="section-title">Appearance</span></div>
+          <div class="settings-grid">
+            <label class="eyebrow" for="theme-select">Preset</label>
+            <select id="theme-select" class="input"></select>
+
+            <label class="eyebrow" for="theme-accent">Accent &amp; Radius</label>
+            <div class="row-gap">
+              <input type="text" id="theme-accent" class="input mono" style="width: 100px" placeholder="#2f80ff" />
+              <input type="range" id="theme-rounding" min="0" max="12" step="1" value="4" />
+              <span id="theme-rounding-val" class="mono dim-small">4px</span>
+            </div>
+
+            <label class="eyebrow" for="theme-density">Density</label>
+            <select id="theme-density" class="input">
+              <option value="comfortable">Comfortable</option>
+              <option value="compact">Compact</option>
+            </select>
+
+            <label class="eyebrow" for="theme-save-id">Save Custom</label>
+            <div class="row-gap">
+              <input type="text" id="theme-save-id" class="input" placeholder="custom-theme-id" />
+              <button type="button" id="btn-save-theme" class="btn btn-outline btn-sm">Save TOML</button>
+            </div>
+          </div>
+
+          <div id="wcag-warnings" class="wcag-box hidden"></div>
+          <div id="theme-feedback" class="dim-small"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
