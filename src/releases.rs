@@ -18,14 +18,22 @@ const USER_AGENT: &str = concat!("r1xo-launcher/", env!("CARGO_PKG_VERSION"));
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Relative paths preserved across atomic client/server updates.
+/// Relative user/runtime state paths preserved verbatim across atomic updates.
 const PRESERVED_RELATIVE_PATHS: &[&str] = &[
     "r1xo.ini",
+    "client/r1xo.ini",
     "profiles",
     "backend/state",
     "build/profiles319.sqlite3",
-    "server/config",
+    "server/data/local.json",
+    "server/data/state/profiles",
 ];
+
+/// Mixed shipped+user directories: any file shipped in the new release always
+/// replaces the old copy (so changed configs/defaults are never overwritten by
+/// stale files), while user-added custom files not present in the new release
+/// are carried over.
+const PRESERVED_CUSTOM_ONLY_DIRS: &[&str] = &["server/config", "config"];
 
 pub type Result<T> = std::result::Result<T, ReleaseError>;
 
@@ -1025,6 +1033,41 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn copy_dir_custom_only(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_custom_only(&entry.path(), &dst_path)?;
+        } else if !dst_path.exists() {
+            fs::copy(entry.path(), dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_dir_all_with_retry(path: &Path) -> io::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("failed to remove directory")))
+}
+
 fn preserve_user_state(existing_dir: &Path, new_dir: &Path) -> io::Result<()> {
     for rel in PRESERVED_RELATIVE_PATHS {
         let src = existing_dir.join(rel);
@@ -1048,29 +1091,38 @@ fn preserve_user_state(existing_dir: &Path, new_dir: &Path) -> io::Result<()> {
             fs::copy(&src, &dst)?;
         }
     }
+    for rel in PRESERVED_CUSTOM_ONLY_DIRS {
+        let src = existing_dir.join(rel);
+        if !src.is_dir() {
+            continue;
+        }
+        let dst = new_dir.join(rel);
+        copy_dir_custom_only(&src, &dst)?;
+    }
     Ok(())
 }
 
-/// Atomically swaps `unpack_dir` into `target_dir` while preserving user/runtime state.
+/// Atomically swaps `unpack_dir` into `target_dir` while preserving user/runtime state
+/// and discarding all removed or changed files from the previous release.
 pub fn atomic_swap_component_dir(unpack_dir: &Path, target_dir: &Path) -> Result<()> {
     if let Some(parent) = target_dir.parent() {
         fs::create_dir_all(parent)?;
     }
 
+    let backup_dir = target_dir.with_extension("bak");
+    if backup_dir.exists() {
+        remove_dir_all_with_retry(&backup_dir)?;
+    }
+
     if target_dir.exists() {
         preserve_user_state(target_dir, unpack_dir)?;
-
-        let backup_dir = target_dir.with_extension("bak");
-        if backup_dir.exists() {
-            fs::remove_dir_all(&backup_dir)?;
-        }
 
         fs::rename(target_dir, &backup_dir)?;
         if let Err(err) = fs::rename(unpack_dir, target_dir) {
             let _ = fs::rename(&backup_dir, target_dir);
             return Err(ReleaseError::Io(err));
         }
-        let _ = fs::remove_dir_all(&backup_dir);
+        let _ = remove_dir_all_with_retry(&backup_dir);
     } else {
         fs::rename(unpack_dir, target_dir)?;
     }
@@ -1205,7 +1257,13 @@ where
         stage: DownloadStage::Extracting,
     });
 
-    let extracted_files = extract_zip_safe(&part_path, &unpack_dir)?;
+    let extracted_files = match extract_zip_safe(&part_path, &unpack_dir) {
+        Ok(files) => files,
+        Err(err) => {
+            let _ = remove_dir_all_with_retry(&unpack_dir);
+            return Err(err);
+        }
+    };
     let _ = fs::remove_file(&part_path);
 
     on_progress(DownloadProgress {
@@ -1216,7 +1274,10 @@ where
         stage: DownloadStage::Swapping,
     });
 
-    atomic_swap_component_dir(&unpack_dir, &target_dir)?;
+    if let Err(err) = atomic_swap_component_dir(&unpack_dir, &target_dir) {
+        let _ = remove_dir_all_with_retry(&unpack_dir);
+        return Err(err);
+    }
 
     let key_files = extracted_files.into_iter().take(16).collect();
     let installed = InstalledComponent {
@@ -1599,6 +1660,59 @@ short_bad_hash  ignored.zip
         assert!(target.join("build/profiles319.sqlite3").exists());
         assert!(target.join("new_bin.dll").exists());
         assert!(!target.join("old_bin.dll").exists());
+        assert!(!unpack.exists());
+        assert!(!target.with_extension("bak").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_atomic_swap_replaces_changed_shipped_files_and_cleans_stale_ones() {
+        let root = temp_test_dir("atomic_swap_cleanup");
+        let target = root.join("server");
+        let unpack = root.join("unpack_server");
+
+        // Old server install with a shipped config, a user custom config, stale pre-0.4.0 IWD,
+        // and runtime user state.
+        fs::create_dir_all(target.join("server/config")).unwrap();
+        fs::create_dir_all(target.join("server/data/base/main")).unwrap();
+        fs::create_dir_all(target.join("server/data/state/profiles")).unwrap();
+        fs::write(target.join("server/config/codomp319.cfg"), b"old default cfg\n").unwrap();
+        fs::write(target.join("server/config/custom_admin.cfg"), b"set sv_hostname \"Mine\"\n")
+            .unwrap();
+        fs::write(target.join("server/data/base/main/iw_model_00.iwd"), b"stale").unwrap();
+        fs::write(target.join("server/data/local.json"), b"{\"GameDir\":\"D:\\\\game\"}").unwrap();
+        fs::write(target.join("server/data/state/profiles/p1.json"), b"{\"xp\":999}").unwrap();
+
+        // New release updates codomp319.cfg, adds 319ref, and drops iw_model_00.iwd.
+        fs::create_dir_all(unpack.join("server/config")).unwrap();
+        fs::create_dir_all(unpack.join("server/data/319ref/mp")).unwrap();
+        fs::write(unpack.join("server/config/codomp319.cfg"), b"new default cfg\n").unwrap();
+        fs::write(
+            unpack.join("server/data/319ref/mp/constConfigStrings_mp.csv"),
+            b"4289,damage_feedback\n",
+        )
+        .unwrap();
+
+        atomic_swap_component_dir(&unpack, &target).unwrap();
+
+        // Changed shipped file MUST be updated, not overwritten by old copy.
+        assert_eq!(
+            fs::read_to_string(target.join("server/config/codomp319.cfg")).unwrap(),
+            "new default cfg\n"
+        );
+        // Custom user config MUST survive.
+        assert_eq!(
+            fs::read_to_string(target.join("server/config/custom_admin.cfg")).unwrap(),
+            "set sv_hostname \"Mine\"\n"
+        );
+        // Stale removed file MUST be gone; new file MUST be present.
+        assert!(!target.join("server/data/base/main/iw_model_00.iwd").exists());
+        assert!(target.join("server/data/319ref/mp/constConfigStrings_mp.csv").exists());
+        // Server user state MUST survive.
+        assert!(target.join("server/data/local.json").exists());
+        assert!(target.join("server/data/state/profiles/p1.json").exists());
+        assert!(!target.with_extension("bak").exists());
         assert!(!unpack.exists());
 
         let _ = fs::remove_dir_all(&root);
