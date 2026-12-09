@@ -17,8 +17,18 @@ fn main() {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| {
+            // Prefer the 7-char commit shorthand of the latest tagged release commit.
+            let tag = Command::new("git")
+                .args(["describe", "--tags", "--abbrev=0"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let target = tag.as_deref().unwrap_or("HEAD");
             Command::new("git")
-                .args(["rev-parse", "--short=7", "HEAD"])
+                .args(["rev-parse", "--short=7", target])
                 .output()
                 .ok()
                 .filter(|o| o.status.success())
