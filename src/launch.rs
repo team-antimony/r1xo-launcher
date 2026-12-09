@@ -501,10 +501,8 @@ pub fn ensure_local_backend_with_log(
     let mut server_launcher_candidates = Vec::new();
     if let Some(parent) = client_dir.parent() {
         server_launcher_candidates.push(parent.join("server").join("start-server.ps1"));
-        server_launcher_candidates.push(parent.join("server").join("START-PRIVATE.cmd"));
     }
     server_launcher_candidates.push(client_dir.join("server").join("start-server.ps1"));
-    server_launcher_candidates.push(client_dir.join("server").join("START-PRIVATE.cmd"));
     if let Some(launcher_path) = server_launcher_candidates.into_iter().find(|p| p.is_file()) {
         cmd.arg("--custom-game-launcher").arg(launcher_path);
     }
