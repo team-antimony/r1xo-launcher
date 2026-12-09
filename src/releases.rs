@@ -27,6 +27,8 @@ const PRESERVED_RELATIVE_PATHS: &[&str] = &[
     "build/profiles319.sqlite3",
     "server/data/local.json",
     "server/data/state/profiles",
+    "server/userraw",
+    "userraw",
 ];
 
 /// Mixed shipped+user directories: any file shipped in the new release always
