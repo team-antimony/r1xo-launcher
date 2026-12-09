@@ -1,5 +1,5 @@
 # r1xo Launcher — Default Theme (PAL_PLAIN)
-# Matte charcoal surfaces with CoDOL electric blue accent.
+# Canonical palette: branding/r1xo/palette.json (matte charcoal + Electric Blue #2f80ff).
 name = "Default"
 id = "default"
 dark = true
@@ -8,12 +8,12 @@ dark = true
 bg_top = "#0d0d11"
 bg_bottom = "#111115"
 panel = "#19191d"
-panel_line = "#343640"
-border = "#686b7a"
+panel_line = "#3f4250"
+border = "#767a8c"
 
 field = "#0f1014"
-field_line = "#727585"
-field_hot = "#9da2b3"
+field_line = "#7a7e91"
+field_hot = "#adb2c4"
 select = "#232a3a"
 select_line = "#2f80ff"
 
@@ -26,18 +26,18 @@ primary_down = "#1556b8"
 primary_off = "#1b1b20"
 primary_text = "#ffffff"
 
-secondary = "#1d1e26"
-secondary_hot = "#292b36"
-secondary_line = "#727585"
+secondary = "#20222b"
+secondary_hot = "#2d303d"
+secondary_line = "#7a7e91"
 
 text = "#ffffff"
-text_secondary = "#d8e0eb"
-text_dim = "#aeb8c7"
-text_faint = "#8e98a8"
+text_secondary = "#d4dbe6"
+text_dim = "#9da6b5"
+text_faint = "#7d8696"
 
-ok = "#71d97c"
-bad = "#ff8f8f"
-warn = "#e8b04a"
+ok = "#34d399"
+bad = "#f87171"
+warn = "#fbbf24"
 
 [metrics]
 card_rounding = 4.0
