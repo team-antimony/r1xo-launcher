@@ -8,12 +8,14 @@ use std::process::ExitCode;
 use clap::Parser;
 
 use r1xo_launcher::cli::CliArgs;
-use r1xo_launcher::config::{list_profiles, profile_ini_path, LauncherPrefs, R1IniConfig};
+use r1xo_launcher::config::{
+    list_profiles, profile_ini_path, sanitize_profile_name, LauncherPrefs, R1IniConfig,
+};
 use r1xo_launcher::detect::{autodetect_in_dir, BuildRegistry, DetectionResult};
 use r1xo_launcher::launch::{
     is_client_or_server_running, launch_client, launch_server, ClientLaunchOptions, ServerLaunchOptions, VideoOptions,
 };
-use r1xo_launcher::paths::StagingPaths;
+use r1xo_launcher::paths::{sanitize_user_path, StagingPaths};
 use r1xo_launcher::releases::{
     discover_releases, download_verify_and_stage, fetch_master_metadata, load_installed_state, Component,
     ReleaseChannel,
@@ -103,11 +105,12 @@ fn apply_profile_and_sets(cli: &CliArgs, paths: &StagingPaths) -> Result<(), u8>
             eprintln!("r1xo: cannot switch profiles while client or server is running");
             return Err(1);
         }
-        let prof_path = profile_ini_path(&paths.profiles_dir, profile);
+        let safe_profile = sanitize_profile_name(profile);
+        let prof_path = profile_ini_path(&paths.profiles_dir, &safe_profile);
         if prof_path.exists() {
             ini = R1IniConfig::load_or_default(&prof_path);
         }
-        ini.set_profile(profile);
+        ini.set_profile(&safe_profile);
         changed = true;
     }
 
@@ -233,12 +236,12 @@ fn run_cli_client(cli: &CliArgs, paths: &StagingPaths) -> ExitCode {
     let registry = BuildRegistry::new();
     let game_dir = cli
         .effective_game_dir()
+        .map(|p| sanitize_user_path(&p.to_string_lossy()))
+        .filter(|p| !p.as_os_str().is_empty())
         .or_else(|| {
             ini.get("game_dir")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .filter(|p| p.is_dir())
+                .map(sanitize_user_path)
+                .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
         })
         .or_else(|| {
             std::env::current_exe()
@@ -332,8 +335,23 @@ fn run_cli_client(cli: &CliArgs, paths: &StagingPaths) -> ExitCode {
 }
 
 fn run_cli_server(cli: &CliArgs, paths: &StagingPaths) -> ExitCode {
+    let ini = R1IniConfig::load_or_default(&paths.ini_path);
+    let game_dir = cli
+        .effective_game_dir()
+        .map(|p| sanitize_user_path(&p.to_string_lossy()))
+        .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+        .or_else(|| {
+            ini.get("game_dir")
+                .map(sanitize_user_path)
+                .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+        });
+    let master = cli
+        .effective_master()
+        .or_else(|| non_empty(ini.master()));
     let opts = ServerLaunchOptions {
         server_dir: paths.server_dir.clone(),
+        game_dir,
+        master,
         exe_name: None,
         extra_args: Vec::new(),
         wine_bin: cli.wine.clone(),

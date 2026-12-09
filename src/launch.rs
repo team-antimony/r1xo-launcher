@@ -51,10 +51,12 @@ pub struct ClientLaunchOptions {
     pub disable_cef: bool,
 }
 
-/// Options for launching the staged dedicated server (`codoMP_319.exe`).
+/// Options for launching the staged dedicated server (`start-server.ps1` / `codoMP_319.exe`).
 #[derive(Debug, Clone)]
 pub struct ServerLaunchOptions {
     pub server_dir: PathBuf,
+    pub game_dir: Option<PathBuf>,
+    pub master: Option<String>,
     pub exe_name: Option<String>,
     pub extra_args: Vec<String>,
     pub wine_bin: Option<PathBuf>,
@@ -432,14 +434,25 @@ pub fn ensure_local_backend(
     game_server: &str,
     logs: &mut Vec<String>,
 ) -> Result<Option<Child>, String> {
-    ensure_local_backend_with_log(client_dir, player_name, game_server, None, None, None, logs)
+    ensure_local_backend_with_log(
+        client_dir,
+        None,
+        player_name,
+        game_server,
+        None,
+        None,
+        None,
+        logs,
+    )
 }
 
 /// Starts the local Demonware backend (`backend/local_auth/server.py`) with
 /// `CREATE_NO_WINDOW` on Windows, piping stdout/stderr asynchronously to
 /// `backend.log` and an optional UI log channel (`log_tx`).
+#[allow(clippy::too_many_arguments)]
 pub fn ensure_local_backend_with_log(
     client_dir: &Path,
+    game_dir: Option<&Path>,
     player_name: &str,
     game_server: &str,
     steam: Option<&SteamEnv>,
@@ -505,6 +518,11 @@ pub fn ensure_local_backend_with_log(
     server_launcher_candidates.push(client_dir.join("server").join("start-server.ps1"));
     if let Some(launcher_path) = server_launcher_candidates.into_iter().find(|p| p.is_file()) {
         cmd.arg("--custom-game-launcher").arg(launcher_path);
+    }
+    if let Some(gdir) = game_dir.filter(|p| p.is_dir()) {
+        cmd.arg("--custom-game-dir").arg(gdir);
+        cmd.env("R1_GAME_DIR", gdir);
+        cmd.env("R1MOD_GAME_DIR", gdir);
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -728,6 +746,7 @@ pub fn launch_client_with_log(
     );
     let _backend_child = ensure_local_backend_with_log(
         &opts.client_dir,
+        Some(&opts.game_dir),
         &opts.player_name,
         &opts.game_server,
         Some(&steam_env),
@@ -759,6 +778,10 @@ pub fn launch_client_with_log(
         .unwrap_or("codoMP_client_shipRetail.exe");
 
     cmd.env("R1MOD_HOME", &opts.client_dir);
+    if let Some(log_dir) = backend_log_path.and_then(|p| p.parent()) {
+        let _ = fs::create_dir_all(log_dir);
+        cmd.env("R1MOD_LOG_DIR", log_dir);
+    }
     cmd.env("R1MOD_GAME_DIR", &opts.game_dir);
     cmd.env("R1MOD_TARGET_EXE", exe_name);
     cmd.env("R1MOD_RUNTIME_UNPACK_319", "1");
@@ -817,9 +840,101 @@ pub fn launch_client_with_log(
     })
 }
 
-/// Launches the staged dedicated server (`codoMP_319.exe`) natively on Windows
-/// or via Wine on Unix.
+/// Launches the staged dedicated server via `start-server.ps1` (Windows) /
+/// `start-server.sh` (Unix) when present so paths, config templates, security key,
+/// and `+map` are prepared properly; falls back to direct `codoMP_319.exe` spawn.
 pub fn launch_server(opts: &ServerLaunchOptions) -> Result<LaunchOutcome, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let ps1 = opts.server_dir.join("start-server.ps1");
+        if ps1.is_file() {
+            let mut cmd = Command::new("powershell.exe");
+            cmd.current_dir(&opts.server_dir)
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                .arg(&ps1);
+            if let Some(gdir) = opts.game_dir.as_deref().filter(|p| p.is_dir()) {
+                cmd.arg("-GameDir").arg(gdir);
+            }
+            if let Some(master) = opts
+                .master
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cmd.arg("-Master").arg(master);
+            }
+            if let Some(exe) = opts.exe_name.as_deref().filter(|s| !s.is_empty()) {
+                cmd.arg("-Exe").arg(exe);
+            }
+            cmd.args(&opts.extra_args);
+            apply_no_window(&mut cmd);
+
+            let out = cmd
+                .output()
+                .map_err(|e| format!("could not run {}: {e}", ps1.display()))?;
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let mut logs: Vec<String> = stdout
+                .lines()
+                .chain(stderr.lines())
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(|l| format!("[server] {l}"))
+                .collect();
+
+            if !out.status.success() {
+                let reason = logs
+                    .iter()
+                    .find(|l| !l.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| format!("exit code {:?}", out.status.code()));
+                return Err(format!("start-server.ps1 failed: {reason}"));
+            }
+            if logs.is_empty() {
+                logs.push(format!("started dedicated server via {}", ps1.display()));
+            }
+            return Ok(LaunchOutcome {
+                child: None,
+                exit_code: out.status.code(),
+                logs,
+            });
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let sh = opts.server_dir.join("start-server.sh");
+        if sh.is_file() {
+            let mut cmd = Command::new("sh");
+            cmd.current_dir(&opts.server_dir).arg(&sh);
+            if let Some(gdir) = opts.game_dir.as_deref().filter(|p| p.is_dir()) {
+                cmd.env("R1_GAME_DIR", gdir);
+            }
+            if let Some(master) = opts
+                .master
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cmd.env("R1_MASTER", master);
+            }
+            cmd.args(&opts.extra_args);
+            let child = cmd
+                .spawn()
+                .map_err(|e| format!("could not run {}: {e}", sh.display()))?;
+            let logs = vec![format!(
+                "started dedicated server pid {} ({})",
+                child.id(),
+                sh.display()
+            )];
+            return Ok(LaunchOutcome {
+                child: Some(child),
+                exit_code: None,
+                logs,
+            });
+        }
+    }
+
     let exe_name = opts.exe_name.as_deref().unwrap_or("codoMP_319.exe");
     let direct = opts.server_dir.join(exe_name);
     let in_bin = opts.server_dir.join("bin").join(exe_name);
@@ -989,16 +1104,17 @@ fn find_on_path(bin: &str) -> Option<PathBuf> {
     None
 }
 
-/// Returns `true` if a CoDOL 3.19 client or dedicated server process is currently running.
-///
-/// Used by atomic staging/update and profile-switch operations to refuse swaps
-/// while game binaries are locked.
-pub fn is_client_or_server_running() -> bool {
-    const TARGETS: &[&str] = &[
-        "codomp_client_shipretail.exe",
-        "codomp_319.exe",
-        "codomp_319_debug.exe",
-    ];
+/// Live running status of client and dedicated server processes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunningProcesses {
+    pub client: bool,
+    pub server: bool,
+}
+
+/// Detects whether CoDOL 3.19 client and/or dedicated server processes are currently running.
+pub fn detect_running_processes() -> RunningProcesses {
+    const CLIENT_NAMES: &[&str] = &["codomp_client_shipretail.exe"];
+    const SERVER_NAMES: &[&str] = &["codomp_319.exe", "codomp_319_debug.exe"];
 
     #[cfg(target_os = "windows")]
     {
@@ -1009,29 +1125,35 @@ pub fn is_client_or_server_running() -> bool {
         apply_no_window(&mut cmd);
         if let Ok(out) = cmd.output() {
             let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-            return TARGETS.iter().any(|t| text.contains(t));
+            return RunningProcesses {
+                client: CLIENT_NAMES.iter().any(|t| text.contains(t)),
+                server: SERVER_NAMES.iter().any(|t| text.contains(t)),
+            };
         }
-        false
+        RunningProcesses::default()
     }
 
     #[cfg(target_os = "linux")]
     {
+        let mut res = RunningProcesses::default();
         if let Ok(entries) = fs::read_dir("/proc") {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 if !name.to_string_lossy().chars().all(|c| c.is_ascii_digit()) {
                     continue;
                 }
-                let cmdline_path = entry.path().join("cmdline");
-                if let Ok(bytes) = fs::read(cmdline_path) {
+                if let Ok(bytes) = fs::read(entry.path().join("cmdline")) {
                     let lower = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-                    if TARGETS.iter().any(|t| lower.contains(t)) {
-                        return true;
+                    if CLIENT_NAMES.iter().any(|t| lower.contains(t)) {
+                        res.client = true;
+                    }
+                    if SERVER_NAMES.iter().any(|t| lower.contains(t)) {
+                        res.server = true;
                     }
                 }
             }
         }
-        false
+        res
     }
 
     #[cfg(target_os = "macos")]
@@ -1043,14 +1165,158 @@ pub fn is_client_or_server_running() -> bool {
             .output()
         {
             let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-            return TARGETS.iter().any(|t| text.contains(t));
+            return RunningProcesses {
+                client: CLIENT_NAMES.iter().any(|t| text.contains(t)),
+                server: SERVER_NAMES.iter().any(|t| text.contains(t)),
+            };
         }
-        false
+        RunningProcesses::default()
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
-        false
+        RunningProcesses::default()
+    }
+}
+
+/// Returns `true` if a CoDOL 3.19 client or dedicated server process is currently running.
+///
+/// Used by atomic staging/update and profile-switch operations to refuse swaps
+/// while game binaries are locked.
+pub fn is_client_or_server_running() -> bool {
+    let r = detect_running_processes();
+    r.client || r.server
+}
+
+/// Terminates running CoDOL 3.19 client processes and any local `local_auth.server`
+/// backend listening on ports 8443/3075.
+pub fn stop_client_processes() -> Result<Vec<String>, String> {
+    let mut logs = Vec::new();
+    if kill_by_image_name("codoMP_client_shipRetail.exe") {
+        logs.push("Stopped CoDOL client (codoMP_client_shipRetail.exe).".to_string());
+    }
+    if let Some(pid) = find_backend_listener_pid() {
+        if kill_by_pid(pid) {
+            logs.push(format!("Stopped local backend (PID {pid})."));
+        }
+    }
+    if logs.is_empty() {
+        logs.push("No running client or local backend process found.".to_string());
+    }
+    Ok(logs)
+}
+
+/// Terminates running r1xo dedicated server processes (`codoMP_319.exe` / `codoMP_319_debug.exe`).
+pub fn stop_server_processes() -> Result<Vec<String>, String> {
+    let mut logs = Vec::new();
+    for img in ["codoMP_319.exe", "codoMP_319_debug.exe"] {
+        if kill_by_image_name(img) {
+            logs.push(format!("Stopped dedicated server ({img})."));
+        }
+    }
+    if logs.is_empty() {
+        logs.push("No running dedicated server process found.".to_string());
+    }
+    Ok(logs)
+}
+
+fn kill_by_image_name(image: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/F", "/IM", image])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        apply_no_window(&mut cmd);
+        cmd.status().is_ok_and(|s| s.success())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Command::new("pkill")
+            .args(["-f", image])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+}
+
+fn kill_by_pid(pid: u32) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/F", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        apply_no_window(&mut cmd);
+        cmd.status().is_ok_and(|s| s.success())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+}
+
+/// Finds the PID of a local Python backend listening on TCP 8443 or 3075.
+fn find_backend_listener_pid() -> Option<u32> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("netstat");
+        cmd.args(["-ano", "-p", "TCP"]);
+        apply_no_window(&mut cmd);
+        let out = cmd.output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        for port in [8443u16, 3075] {
+            let needle = format!(":{port}");
+            for line in text.lines() {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 5
+                    && cols[0].eq_ignore_ascii_case("TCP")
+                    && cols[1].ends_with(&needle)
+                    && cols[3].eq_ignore_ascii_case("LISTENING")
+                {
+                    if let Ok(pid) = cols[4].parse::<u32>() {
+                        let mut tl = Command::new("tasklist");
+                        tl.args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]);
+                        apply_no_window(&mut tl);
+                        if let Ok(tl_out) = tl.output() {
+                            let tl_text = String::from_utf8_lossy(&tl_out.stdout).to_ascii_lowercase();
+                            if tl_text.contains("python") {
+                                return Some(pid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        for port in [8443u16, 3075] {
+            if let Ok(out) = Command::new("lsof")
+                .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-t"])
+                .output()
+            {
+                if let Some(pid) = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .next()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                {
+                    return Some(pid);
+                }
+            }
+        }
+        None
     }
 }
 

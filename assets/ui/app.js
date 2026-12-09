@@ -4,53 +4,172 @@
 
   const $ = (id) => document.getElementById(id);
 
+  let deleteArmed = false;
+  let deleteArmTimer = null;
+  let toastTimer = null;
+  let lastBusy = false;
+  let clientRunning = false;
+  let serverRunning = false;
+
   function post(msg) {
     if (window.ipc && typeof window.ipc.postMessage === "function") {
       window.ipc.postMessage(JSON.stringify(msg));
     }
   }
 
+  function setValueSafe(el, value) {
+    if (el && document.activeElement !== el) {
+      el.value = value;
+    }
+  }
+
+  function showToast(message, kind = "ok") {
+    const el = $("toast");
+    if (!el) return;
+    el.textContent = message;
+    el.className = `toast toast-${kind}`;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      el.classList.add("hidden");
+    }, 3200);
+  }
+
+  function formatBytes(n) {
+    if (!n || n <= 0) return "0 B";
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
   // ---- Tabs ----
-  document.querySelectorAll(".tab-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const target = btn.dataset.tab;
-      document.querySelectorAll(".tab-btn").forEach((b) => {
-        const active = b.dataset.tab === target;
-        b.classList.toggle("active", active);
-        b.setAttribute("aria-selected", active ? "true" : "false");
-      });
-      document.querySelectorAll(".view").forEach((v) => {
-        v.classList.toggle("active", v.id === `view-${target}`);
-      });
+  function switchTab(target) {
+    document.querySelectorAll(".tab-btn").forEach((b) => {
+      const active = b.dataset.tab === target;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", active ? "true" : "false");
     });
+    document.querySelectorAll(".view").forEach((v) => {
+      v.classList.toggle("active", v.id === `view-${target}`);
+    });
+  }
+
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  });
+
+  $("btn-goto-releases").addEventListener("click", () => switchTab("releases"));
+
+  // ---- Keyboard Shortcuts & Native Desktop Guardrails ----
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+      if (e.key === "1") { e.preventDefault(); switchTab("play"); return; }
+      if (e.key === "2") { e.preventDefault(); switchTab("releases"); return; }
+      if (e.key === "3") { e.preventDefault(); switchTab("settings"); return; }
+      // Prevent accidental browser print/save dialogs
+      if (e.key === "p" || e.key === "P" || e.key === "s" || e.key === "S") {
+        e.preventDefault();
+        return;
+      }
+    }
+    if (e.key === "F5") {
+      e.preventDefault();
+      const activeTab = document.querySelector(".tab-btn.active")?.dataset.tab;
+      if (activeTab === "releases") {
+        post({ type: "check_updates" });
+      } else {
+        post({ type: "recheck_game" });
+      }
+    }
+  });
+
+  // Suppress default browser context menu outside editable inputs and log text
+  document.addEventListener("contextmenu", (e) => {
+    const tag = e.target?.tagName;
+    const isEditable = tag === "INPUT" || tag === "TEXTAREA" || e.target?.closest?.(".log-box");
+    if (!isEditable) {
+      e.preventDefault();
+    }
   });
 
   // ---- Profile Controls ----
+  const TRASH_SVG = '<svg class="ic" aria-hidden="true"><use href="#ic-trash" /></svg><span class="icon-label">Delete</span>';
+
+  function resetDeleteArm() {
+    deleteArmed = false;
+    clearTimeout(deleteArmTimer);
+    const btn = $("btn-del-profile");
+    btn.innerHTML = TRASH_SVG;
+    btn.title = "Delete selected profile";
+    btn.classList.remove("btn-danger-confirm");
+  }
+
   $("profile-select").addEventListener("change", (e) => {
+    resetDeleteArm();
     post({ type: "select_profile", name: e.target.value });
   });
+
   $("btn-new-profile").addEventListener("click", () => {
+    resetDeleteArm();
     $("profile-select-row").classList.add("hidden");
     $("profile-new-row").classList.remove("hidden");
     $("new-profile-input").value = "";
     $("new-profile-input").focus();
   });
-  $("btn-cancel-profile").addEventListener("click", () => {
+
+  function cancelNewProfile() {
     $("profile-new-row").classList.add("hidden");
     $("profile-select-row").classList.remove("hidden");
-  });
-  $("btn-save-profile").addEventListener("click", () => {
+  }
+
+  function submitNewProfile() {
     const name = $("new-profile-input").value.trim();
-    if (name) post({ type: "create_profile", name });
-    $("profile-new-row").classList.add("hidden");
-    $("profile-select-row").classList.remove("hidden");
+    if (name) {
+      post({ type: "create_profile", name });
+    }
+    cancelNewProfile();
+  }
+
+  $("btn-cancel-profile").addEventListener("click", cancelNewProfile);
+  $("btn-save-profile").addEventListener("click", submitNewProfile);
+  $("new-profile-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); submitNewProfile(); }
+    if (e.key === "Escape") { e.preventDefault(); cancelNewProfile(); }
   });
 
-  // ---- Game Directory ----
+  $("btn-del-profile").addEventListener("click", () => {
+    const current = $("profile-select").value;
+    if (!current || current === "default") return;
+    if (!deleteArmed) {
+      deleteArmed = true;
+      const btn = $("btn-del-profile");
+      btn.textContent = "Confirm?";
+      btn.classList.add("btn-danger-confirm");
+      clearTimeout(deleteArmTimer);
+      deleteArmTimer = setTimeout(resetDeleteArm, 3500);
+      return;
+    }
+    resetDeleteArm();
+    post({ type: "delete_profile", name: current });
+  });
+
+  // ---- Game Directory & Folder Actions ----
   $("btn-browse-game").addEventListener("click", () => post({ type: "pick_game_dir" }));
+  $("btn-autofind-game").addEventListener("click", () => post({ type: "auto_find_game" }));
   $("btn-recheck-game").addEventListener("click", () => post({ type: "recheck_game" }));
-  $("game-dir").addEventListener("change", (e) => {
-    post({ type: "set_game_dir", path: e.target.value.trim() });
+  $("btn-open-game").addEventListener("click", () => post({ type: "open_dir", target: "game" }));
+  $("btn-open-staging").addEventListener("click", () => post({ type: "open_dir", target: "staging" }));
+  $("btn-open-logs").addEventListener("click", () => post({ type: "open_dir", target: "logs" }));
+
+  function commitGameDir() {
+    post({ type: "set_game_dir", path: $("game-dir").value.trim() });
+  }
+  $("game-dir").addEventListener("change", commitGameDir);
+  $("game-dir").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      commitGameDir();
+      $("game-dir").blur();
+    }
   });
 
   // ---- Config Patch ----
@@ -81,6 +200,7 @@
         channel: $("cfg-channel").value,
         auto_update_client: $("cfg-auto-client").checked,
         auto_update_server: $("cfg-auto-server").checked,
+        show_button_labels: $("cfg-show-labels").checked,
       },
     });
   }
@@ -92,14 +212,18 @@
     "cfg-ui-theme", "cfg-hide-unsupported", "cfg-input-raw", "cfg-input-gamepad", "cfg-disable-cef",
     "cfg-steam", "cfg-steam-app-id", "cfg-steam-tcls",
     "cfg-discord", "cfg-discord-invite",
-    "cfg-channel", "cfg-auto-client", "cfg-auto-server",
+    "cfg-channel", "cfg-auto-client", "cfg-auto-server", "cfg-show-labels",
   ].forEach((id) => {
     $(id).addEventListener("change", emitConfigPatch);
   });
 
-  // ---- Launch & Releases ----
-  $("btn-play").addEventListener("click", () => post({ type: "launch_client" }));
-  $("btn-host").addEventListener("click", () => post({ type: "launch_server" }));
+  // ---- Launch, Stop & Releases ----
+  $("btn-play").addEventListener("click", () => {
+    post({ type: clientRunning ? "stop_client" : "launch_client" });
+  });
+  $("btn-host").addEventListener("click", () => {
+    post({ type: serverRunning ? "stop_server" : "launch_server" });
+  });
   $("btn-check-updates").addEventListener("click", () => post({ type: "check_updates" }));
   $("btn-install-launcher").addEventListener("click", () => post({ type: "install_release", component: "launcher" }));
   $("btn-install-client").addEventListener("click", () => post({ type: "install_release", component: "client" }));
@@ -107,6 +231,78 @@
   $("btn-install-server").addEventListener("click", () => post({ type: "install_release", component: "server" }));
   $("btn-verify-server").addEventListener("click", () => post({ type: "verify_release", component: "server" }));
   $("btn-export-logs").addEventListener("click", () => post({ type: "export_support_logs" }));
+
+  // ---- Log Drawer ----
+  $("btn-toggle-log").addEventListener("click", () => {
+    const drawer = $("log-drawer");
+    const open = drawer.classList.toggle("hidden") === false;
+    $("btn-toggle-log").setAttribute("aria-expanded", open ? "true" : "false");
+    if (open) {
+      const box = $("log-output");
+      box.scrollTop = box.scrollHeight;
+    }
+  });
+
+  function appendLogLine(line) {
+    const box = $("log-output");
+    const row = document.createElement("div");
+    row.className = "log-line";
+    const s = String(line ?? "");
+
+    const span = (cls, text) => {
+      const el = document.createElement("span");
+      el.className = cls;
+      el.textContent = text;
+      return el;
+    };
+
+    // Structured client-style line: [HH:MM:SS.mmm] [LEVEL] [tag] body
+    const m = /^(\[\d{2}:\d{2}:\d{2}\.\d{3}\])\s+(\[[A-Z ]{5}\])(?:\s+(\[[^\]]{1,20}\]))?(.*)$/.exec(s);
+    if (m) {
+      const lvl = m[2].slice(1, 6).trim().toLowerCase() || "raw";
+      row.appendChild(span("log-ts", m[1] + " "));
+      row.appendChild(span(`log-lvl log-lvl-${lvl}`, m[2]));
+      if (m[3]) row.appendChild(span("log-tag", " " + m[3]));
+      row.appendChild(span(`log-msg log-msg-${lvl}`, m[4] || ""));
+    } else {
+      // Launcher / [backend] / [server] lines
+      const pm = /^(\[(?:backend|server|r1xo)\])\s*(.*)$/i.exec(s);
+      const body = pm ? pm[2] : s;
+      const lower = body.toLowerCase();
+      let kind = "info";
+      if (/\b(failed|error|cannot|refusing|fatal|traceback)\b/.test(lower)) kind = "error";
+      else if (/\b(warn|warning|not found|timed out|skipped)\b/.test(lower)) kind = "warn";
+      else if (/\b(verified|exported|started|switched|found|installed|ready|stopped)\b/.test(lower)) kind = "ok";
+
+      if (pm) row.appendChild(span("log-tag", pm[1] + " "));
+      row.appendChild(span(`log-msg log-msg-${kind}`, body));
+    }
+
+    box.appendChild(row);
+    box.scrollTop = box.scrollHeight;
+  }
+
+  $("btn-clear-logs").addEventListener("click", () => {
+    $("log-output").textContent = "";
+    showToast("Cleared log view", "ok");
+  });
+
+  $("btn-copy-logs").addEventListener("click", () => {
+    const box = $("log-output");
+    const text = box.children.length
+      ? Array.from(box.children, (el) => el.textContent || "").join("\n")
+      : (box.textContent || "");
+    if (!text) {
+      showToast("Log is empty", "warn");
+      return;
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(
+        () => showToast("Copied log to clipboard", "ok"),
+        () => showToast("Clipboard copy failed", "warn")
+      );
+    }
+  });
 
   // ---- Appearance / Theme ----
   function emitTheme() {
@@ -118,18 +314,45 @@
       density: $("theme-density").value,
     });
   }
+
   $("theme-select").addEventListener("change", () => {
     post({ type: "apply_theme", id: $("theme-select").value });
   });
-  $("theme-accent").addEventListener("change", emitTheme);
+
+  $("theme-accent-picker").addEventListener("input", (e) => {
+    $("theme-accent").value = e.target.value;
+  });
+  $("theme-accent-picker").addEventListener("change", (e) => {
+    $("theme-accent").value = e.target.value;
+    emitTheme();
+  });
+  $("theme-accent").addEventListener("change", () => {
+    const val = $("theme-accent").value.trim();
+    if (/^#[0-9a-fA-F]{6}$/.test(val)) {
+      $("theme-accent-picker").value = val;
+    }
+    emitTheme();
+  });
   $("theme-rounding").addEventListener("input", (e) => {
     $("theme-rounding-val").textContent = `${e.target.value}px`;
   });
   $("theme-rounding").addEventListener("change", emitTheme);
   $("theme-density").addEventListener("change", emitTheme);
-  $("btn-save-theme").addEventListener("click", () => {
+  $("btn-reset-theme").addEventListener("click", () => post({ type: "reset_theme" }));
+
+  function submitSaveTheme() {
     const id = $("theme-save-id").value.trim();
-    if (id) post({ type: "save_custom_theme", id });
+    if (id) {
+      post({ type: "save_custom_theme", id });
+      $("theme-save-id").value = "";
+    } else {
+      showToast("Enter a theme ID first", "warn");
+      $("theme-save-id").focus();
+    }
+  }
+  $("btn-save-theme").addEventListener("click", submitSaveTheme);
+  $("theme-save-id").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); submitSaveTheme(); }
   });
 
   // ---- Host -> WebView Receiver ----
@@ -174,7 +397,13 @@
       }
     }
 
-    installBtn.textContent = !rel.installed_version ? "Download" : rel.update_available ? "Update" : "Reinstall";
+    const labelEl = installBtn.querySelector(".btn-label");
+    const labelText = !rel.installed_version ? "Download" : rel.update_available ? "Update" : "Reinstall";
+    if (labelEl) {
+      labelEl.textContent = labelText;
+    } else {
+      installBtn.textContent = labelText;
+    }
     installBtn.disabled = busy || !rel.latest_version;
     if (verifyBtn) {
       verifyBtn.disabled = busy || !rel.installed_version;
@@ -182,6 +411,7 @@
   }
 
   function applyState(s) {
+    lastBusy = Boolean(s.busy);
     $("hdr-version").textContent = `${s.version} (${s.channel})`;
     $("status-text").textContent = s.status_line || "Ready";
     $("status-dot").classList.toggle("busy", Boolean(s.busy || s.checking_updates));
@@ -200,36 +430,44 @@
       opt.selected = p === s.active_profile;
       profSel.appendChild(opt);
     });
+    $("btn-del-profile").disabled = Boolean(s.busy) || !s.active_profile || s.active_profile === "default";
 
-    // Config
+    // Config (never clobber an input the user is actively typing in)
     const c = s.config || {};
-    $("player-name").value = c.player_name || "";
-    $("game-dir").value = c.game_dir || "";
+    setValueSafe($("player-name"), c.player_name || "");
+    setValueSafe($("game-dir"), c.game_dir || "");
     $("skip-intro").checked = Boolean(c.skip_intro);
     $("close-on-launch").checked = Boolean(c.close_on_launch);
-    $("video-res").value = c.video_resolution || "";
-    $("video-mode").value = c.video_window_mode || "";
-    $("video-refresh").value = c.video_refresh || "";
-    $("cfg-server").value = c.game_server || "auto";
-    $("cfg-master").value = c.master || "";
-    $("cfg-args").value = c.game_args || "";
-    $("cfg-lang").value = c.lang || "";
-    $("cfg-ui-theme").value = c.ui_theme || "";
+    setValueSafe($("video-res"), c.video_resolution || "");
+    setValueSafe($("video-mode"), c.video_window_mode || "");
+    setValueSafe($("video-refresh"), c.video_refresh || "");
+    setValueSafe($("cfg-server"), c.game_server || "auto");
+    setValueSafe($("cfg-master"), c.master || "");
+    setValueSafe($("cfg-args"), c.game_args || "");
+    setValueSafe($("cfg-lang"), c.lang || "");
+    setValueSafe($("cfg-ui-theme"), c.ui_theme || "");
     $("cfg-hide-unsupported").checked = c.ui_hide_unsupported !== false;
     $("cfg-input-raw").checked = c.input_raw !== false;
     $("cfg-input-gamepad").checked = c.input_gamepad !== false;
     $("cfg-disable-cef").checked = Boolean(c.client_disable_cef);
-    $("cfg-steam").value = c.steam || "auto";
-    $("cfg-steam-app-id").value = c.steam_app_id || "";
+    setValueSafe($("cfg-steam"), c.steam || "auto");
+    setValueSafe($("cfg-steam-app-id"), c.steam_app_id || "");
     $("cfg-steam-tcls").checked = c.steam_tcls !== false;
     $("cfg-discord").checked = Boolean(c.discord);
     $("cfg-discord-invite").checked = c.discord_invite !== false;
 
+    if (s.staging_dir) {
+      $("staging-dir-display").value = s.staging_dir;
+    }
+
     // Prefs & Themes
     const p = s.prefs || {};
-    $("cfg-channel").value = p.channel || "release";
+    setValueSafe($("cfg-channel"), p.channel || "release");
     $("cfg-auto-client").checked = Boolean(p.auto_update_client);
     $("cfg-auto-server").checked = Boolean(p.auto_update_server);
+    const showLabels = Boolean(p.show_button_labels);
+    $("cfg-show-labels").checked = showLabels;
+    document.querySelector(".app-shell")?.classList.toggle("show-labels", showLabels);
 
     const themeSel = $("theme-select");
     themeSel.innerHTML = "";
@@ -240,35 +478,86 @@
       opt.selected = t.id === p.theme_id;
       themeSel.appendChild(opt);
     });
-    $("theme-accent").value = p.accent_hex || "#2f80ff";
+    const accentHex = p.accent_hex || "#2f80ff";
+    setValueSafe($("theme-accent"), accentHex);
+    if (/^#[0-9a-fA-F]{6}$/.test(accentHex)) {
+      $("theme-accent-picker").value = accentHex;
+    }
     const r = p.rounding != null ? p.rounding : 4;
     $("theme-rounding").value = r;
-    $("theme-rounding-val").textContent = `${r}px`;
-    $("theme-density").value = p.density || "comfortable";
+    $("theme-rounding-val").textContent = `${Math.round(r)}px`;
+    setValueSafe($("theme-density"), p.density || "comfortable");
+    $("btn-reset-theme").classList.toggle("hidden", !s.has_theme_overrides);
 
     const warnBox = $("wcag-warnings");
     if (s.wcag_warnings && s.wcag_warnings.length > 0) {
-      warnBox.textContent = "WCAG contrast warning: " + s.wcag_warnings.join(" | ");
+      warnBox.textContent = "Contrast warning: " + s.wcag_warnings.join(" | ");
       warnBox.classList.remove("hidden");
     } else {
       warnBox.classList.add("hidden");
     }
 
-    // Detection badge
+    // Detection badge + inline hint
     const det = s.detection || {};
     const badge = $("detect-badge");
     badge.className = "badge " + (det.status === "verified" ? "badge-ok" : det.status === "rejected" ? "badge-bad" : "badge-warn");
     $("detect-text").textContent = det.label || "Unknown";
     badge.title = det.reason || det.exe_path || "";
 
-    $("btn-play").disabled = Boolean(s.busy) || det.status !== "verified";
-    $("btn-host").disabled = Boolean(s.busy) || !s.server_available;
+    const hint = $("detect-hint");
+    if (det.status === "rejected" && det.reason) {
+      hint.textContent = det.reason;
+      hint.className = "field-hint hint-bad";
+    } else if (det.status === "not_found") {
+      hint.textContent = "Point this to your retail Call of Duty: Online 3.19.26.22 folder (containing codoMP_client_shipRetail.exe).";
+      hint.className = "field-hint hint-warn";
+    } else {
+      hint.className = "field-hint hidden";
+    }
+
+    clientRunning = Boolean(s.client_running);
+    serverRunning = Boolean(s.server_running);
+
+    const playBtn = $("btn-play");
+    const playIc = $("ic-play-cta");
+    if (clientRunning) {
+      playBtn.className = "btn btn-danger btn-cta";
+      playBtn.disabled = lastBusy;
+      $("btn-play-label").textContent = lastBusy ? "WORKING…" : "STOP CLIENT";
+      playIc.innerHTML = lastBusy ? '<use href="#ic-refresh" />' : '<use href="#ic-square" />';
+    } else {
+      playBtn.className = "btn btn-primary btn-cta";
+      playBtn.disabled = lastBusy || det.status !== "verified";
+      $("btn-play-label").textContent = lastBusy ? "WORKING…" : "PLAY CLIENT";
+      playIc.innerHTML = lastBusy ? '<use href="#ic-refresh" />' : '<use href="#ic-play" />';
+    }
+    playIc.classList.toggle("ic-spin", lastBusy);
+
+    const hostBtn = $("btn-host");
+    const hostIc = $("ic-host-cta");
+    if (serverRunning) {
+      hostBtn.className = "btn btn-danger-outline btn-host";
+      hostBtn.disabled = lastBusy;
+      $("btn-host-label").textContent = "STOP SERVER";
+      hostIc.innerHTML = '<use href="#ic-square" />';
+    } else {
+      hostBtn.className = "btn btn-outline btn-host";
+      hostBtn.disabled = lastBusy || !s.server_available;
+      $("btn-host-label").textContent = "HOST SERVER";
+      hostIc.innerHTML = '<use href="#ic-server" />';
+    }
+    $("host-hint").classList.toggle("hidden", Boolean(s.server_available || serverRunning));
+
+    const checkBtn = $("btn-check-updates");
+    checkBtn.disabled = Boolean(s.checking_updates || s.busy);
+    $("btn-check-updates-label").textContent = s.checking_updates ? "Checking…" : "Check Updates";
+    $("ic-check-updates").classList.toggle("ic-spin", Boolean(s.checking_updates));
 
     // Releases
     const rels = s.releases || {};
-    if (rels.launcher) renderComponentRelease("launcher", rels.launcher, Boolean(s.busy));
-    if (rels.client) renderComponentRelease("client", rels.client, Boolean(s.busy));
-    if (rels.server) renderComponentRelease("server", rels.server, Boolean(s.busy));
+    if (rels.launcher) renderComponentRelease("launcher", rels.launcher, lastBusy);
+    if (rels.client) renderComponentRelease("client", rels.client, lastBusy);
+    if (rels.server) renderComponentRelease("server", rels.server, lastBusy);
     const anyUpdate = Boolean(
       (rels.launcher && rels.launcher.update_available) ||
       (rels.client && rels.client.update_available) ||
@@ -276,10 +565,15 @@
     );
     $("upd-dot").classList.toggle("hidden", !anyUpdate);
 
+    const footerMaster = $("footer-master");
     if (rels.master) {
       $("master-status").textContent = `Master (${rels.master.endpoint}): ${rels.master.status} | ${rels.master.reachable_servers}/${rels.master.listed_servers} servers reachable`;
+      footerMaster.textContent = `${rels.master.reachable_servers}/${rels.master.listed_servers} servers`;
+      footerMaster.title = `Master ${rels.master.endpoint}: ${rels.master.status}`;
+      footerMaster.classList.remove("hidden");
     } else {
       $("master-status").textContent = s.checking_updates ? "Master: checking…" : "Master: unavailable";
+      footerMaster.classList.add("hidden");
     }
   }
 
@@ -288,21 +582,31 @@
     if (msg.type === "state") {
       applyState(msg.data);
     } else if (msg.type === "log") {
-      const box = $("log-output");
-      box.textContent += (box.textContent ? "\n" : "") + msg.line;
-      box.scrollTop = box.scrollHeight;
+      appendLogLine(msg.line);
       $("status-text").textContent = msg.line;
+    } else if (msg.type === "toast") {
+      showToast(msg.message, msg.kind || "ok");
+    } else if (msg.type === "expand_log") {
+      $("log-drawer").classList.remove("hidden");
+      $("btn-toggle-log").setAttribute("aria-expanded", "true");
+      const box = $("log-output");
+      box.scrollTop = box.scrollHeight;
     } else if (msg.type === "progress") {
       const prefix = msg.component === "launcher" ? "launcher" : msg.component === "server" ? "server" : "client";
+      const wrap = $(`rel-${prefix}-prog-wrap`);
       const prog = $(`rel-${prefix}-prog`);
+      const text = $(`rel-${prefix}-prog-text`);
       if (msg.stage === "Complete") {
-        prog.classList.add("hidden");
+        wrap.classList.add("hidden");
       } else {
-        prog.classList.remove("hidden");
+        wrap.classList.remove("hidden");
         if (msg.total && msg.total > 0) {
-          prog.value = Math.min(100, Math.round((msg.downloaded * 100) / msg.total));
+          const pct = Math.min(100, Math.round((msg.downloaded * 100) / msg.total));
+          prog.value = pct;
+          text.textContent = `${msg.stage} ${pct}% (${formatBytes(msg.downloaded)} / ${formatBytes(msg.total)})`;
         } else {
           prog.removeAttribute("value");
+          text.textContent = msg.downloaded > 0 ? `${msg.stage} (${formatBytes(msg.downloaded)})` : msg.stage;
         }
       }
     }

@@ -6,10 +6,20 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::paths::{sanitize_filename_stem, sanitize_ini_value};
+
 /// Canonical r1xo Discord application ID and public key.
 pub const DISCORD_APP_ID: &str = "1572453547285676072";
 pub const DISCORD_PUBLIC_KEY: &str =
     "f1d7e026eef8bf8b91d5e9f23440816bc08976c2f81da57c674a4e41056427e5";
+
+/// Engine-enforced max visible characters for `player_name`
+/// (`MAX_NAME_LENGTH = 16` including NUL in `r1xo-server/src/q_shared.h`).
+pub const MAX_PLAYER_NAME_LEN: usize = 15;
+
+/// Launcher max visible characters for profile names
+/// (`PROFILE_NAME_MAX = 48` including NUL in `src/launcher/launcher.h`).
+pub const MAX_PROFILE_NAME_LEN: usize = 47;
 
 /// Launcher-specific preferences stored in `<staging>/launcher.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -20,6 +30,9 @@ pub struct LauncherPrefs {
     pub auto_update_server: bool,
     pub channel: String,
     pub theme_overrides: ThemeOverrides,
+    pub show_button_labels: bool,
+    pub window_width: Option<u32>,
+    pub window_height: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -38,8 +51,36 @@ impl Default for LauncherPrefs {
             auto_update_server: false,
             channel: env!("R1_BUILD_CHANNEL").to_string(),
             theme_overrides: ThemeOverrides::default(),
+            show_button_labels: false,
+            window_width: None,
+            window_height: None,
         }
     }
+}
+
+fn atomic_write_string(path: &Path, content: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!(
+        "{}.tmp.{}",
+        path.extension().and_then(|e| e.to_str()).unwrap_or("dat"),
+        std::process::id()
+    ));
+    fs::write(&tmp, content)?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        // On Windows, fs::rename can fail if destination exists on some filesystems
+        let _ = fs::remove_file(path);
+        if let Err(err2) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(if err2.kind() == io::ErrorKind::Other {
+                err
+            } else {
+                err2
+            });
+        }
+    }
+    Ok(())
 }
 
 impl LauncherPrefs {
@@ -51,12 +92,9 @@ impl LauncherPrefs {
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        fs::write(path, json)
+        atomic_write_string(path, &json)
     }
 }
 
@@ -147,10 +185,7 @@ impl R1IniConfig {
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, self.to_ini_string())
+        atomic_write_string(path, &self.to_ini_string())
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
@@ -173,10 +208,16 @@ impl R1IniConfig {
     }
 
     pub fn set(&mut self, key: &str, value: &str) {
+        let clean_key = sanitize_ini_value(key).replace('=', "");
+        let clean_key = clean_key.trim();
+        if clean_key.is_empty() {
+            return;
+        }
+        let clean_val = sanitize_ini_value(value);
         self.sections
             .entry(Self::SECTION.to_string())
             .or_default()
-            .insert(key.to_string(), value.to_string());
+            .insert(clean_key.to_string(), clean_val);
     }
 
     pub fn set_bool(&mut self, key: &str, value: bool) {
@@ -200,7 +241,8 @@ impl R1IniConfig {
         self.get_or("player_name", "player")
     }
     pub fn set_player_name(&mut self, name: &str) {
-        self.set("player_name", name);
+        let clean = sanitize_player_name(name);
+        self.set("player_name", &clean);
     }
 
     pub fn game_server(&self) -> &str {
@@ -375,13 +417,37 @@ pub fn list_profiles(profiles_dir: &Path) -> Vec<String> {
     names
 }
 
+pub fn sanitize_player_name(name: &str) -> String {
+    let clean = sanitize_ini_value(name);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return "player".to_string();
+    }
+    trimmed.chars().take(MAX_PLAYER_NAME_LEN).collect()
+}
+
+pub fn sanitize_profile_name(name: &str) -> String {
+    sanitize_filename_stem(name, "default", MAX_PROFILE_NAME_LEN)
+}
+
 pub fn profile_ini_path(profiles_dir: &Path, name: &str) -> PathBuf {
-    let safe: String = name
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-        .collect();
-    let stem = if safe.is_empty() { "default" } else { safe.as_str() };
+    let stem = sanitize_profile_name(name);
     profiles_dir.join(format!("{stem}.ini"))
+}
+
+/// Delete a custom profile INI file. Refuses to delete `"default"`.
+pub fn delete_profile(profiles_dir: &Path, name: &str) -> io::Result<bool> {
+    let stem = sanitize_profile_name(name);
+    if stem.eq_ignore_ascii_case("default") {
+        return Ok(false);
+    }
+    let path = profiles_dir.join(format!("{stem}.ini"));
+    if path.is_file() {
+        fs::remove_file(path)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 #[cfg(test)]
@@ -479,10 +545,27 @@ foo=bar
                 rounding: Some(6.0),
                 density: Some("compact".to_string()),
             },
+            show_button_labels: true,
+            window_width: Some(720),
+            window_height: Some(680),
         };
         prefs.save(&path).expect("save prefs");
         let loaded = LauncherPrefs::load_or_default(&path);
         assert_eq!(loaded, prefs);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ini_set_sanitizes_newlines_and_profiles_block_reserved_names() {
+        let mut cfg = R1IniConfig::default();
+        cfg.set_player_name("ghost\r\nmaster=evil.com");
+        let reparsed = R1IniConfig::parse(&cfg.to_ini_string());
+        assert_eq!(reparsed.master(), "master.imaginary.network:20810");
+        assert_eq!(reparsed.player_name(), "ghostmaster=evi");
+        assert!(reparsed.player_name().chars().count() <= MAX_PLAYER_NAME_LEN);
+
+        assert_eq!(sanitize_profile_name("CON"), "_CON");
+        assert_eq!(sanitize_profile_name("  My Profile! "), "My_Profile");
+        assert_eq!(sanitize_profile_name("../.."), "default");
     }
 }

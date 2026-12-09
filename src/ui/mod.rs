@@ -13,15 +13,19 @@ use tao::window::{Icon, Theme as WindowTheme, WindowBuilder};
 use wry::{WebContext, WebViewBuilder};
 
 use crate::cli::CliArgs;
-use crate::config::{list_profiles, profile_ini_path, LauncherPrefs, R1IniConfig};
+use crate::config::{
+    delete_profile, list_profiles, profile_ini_path, sanitize_player_name, sanitize_profile_name,
+    LauncherPrefs, R1IniConfig, ThemeOverrides,
+};
 use crate::detect::{
     autodetect_in_dir, scan_common_game_dirs, BuildRegistry, DetectionResult,
 };
 use crate::launch::{
-    is_client_or_server_running, launch_client_with_log, launch_server, ClientLaunchOptions,
+    detect_running_processes, is_client_or_server_running, launch_client_with_log, launch_server,
+    stop_client_processes, stop_server_processes, ClientLaunchOptions, RunningProcesses,
     ServerLaunchOptions, VideoOptions,
 };
-use crate::paths::StagingPaths;
+use crate::paths::{sanitize_user_path, StagingPaths};
 use crate::releases::{
     discover_releases, download_launcher_update, download_verify_and_stage, evaluate_auto_update,
     fetch_master_metadata, load_cached_master_metadata, load_installed_state, verify_installed,
@@ -44,6 +48,7 @@ enum UserEvent {
 #[derive(Debug)]
 enum BgEvent {
     Log(String),
+    AutoUpdateStarted(Component, String),
     DiscoveryDone(Box<DiscoveryResult>),
     MasterDone(MasterMetadata),
     Progress(DownloadProgress),
@@ -57,6 +62,19 @@ enum BgEvent {
         close_after: bool,
         message: String,
     },
+    ProcessState(RunningProcesses),
+    StopDone {
+        message: String,
+        procs: RunningProcesses,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum OpenDirTarget {
+    Game,
+    Staging,
+    Logs,
 }
 
 #[derive(Debug, Deserialize)]
@@ -66,11 +84,16 @@ enum InMsg {
     PickGameDir,
     SetGameDir { path: String },
     RecheckGame,
+    AutoFindGame,
+    OpenDir { target: OpenDirTarget },
     SelectProfile { name: String },
     CreateProfile { name: String },
+    DeleteProfile { name: String },
     SaveConfig { patch: Box<ConfigPatch> },
     LaunchClient,
     LaunchServer,
+    StopClient,
+    StopServer,
     CheckUpdates,
     InstallRelease { component: ComponentKey },
     VerifyRelease { component: ComponentKey },
@@ -81,6 +104,7 @@ enum InMsg {
         rounding: Option<f32>,
         density: Option<String>,
     },
+    ResetTheme,
     SaveCustomTheme { id: String },
 }
 
@@ -128,6 +152,7 @@ struct ConfigPatch {
     channel: Option<String>,
     auto_update_client: Option<bool>,
     auto_update_server: Option<bool>,
+    show_button_labels: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -135,6 +160,8 @@ struct ConfigPatch {
 enum OutMsg {
     State { data: Box<StatePayload> },
     Log { line: String },
+    Toast { message: String, kind: &'static str },
+    ExpandLog,
     Progress {
         component: &'static str,
         stage: String,
@@ -151,7 +178,10 @@ struct StatePayload {
     busy: bool,
     checking_updates: bool,
     status_line: String,
+    staging_dir: String,
     server_available: bool,
+    client_running: bool,
+    server_running: bool,
     profiles: Vec<String>,
     active_profile: String,
     config: ConfigPayload,
@@ -160,6 +190,8 @@ struct StatePayload {
     releases: ReleasesPayload,
     themes: Vec<ThemeSummary>,
     active_theme_css: String,
+    theme_dark: bool,
+    has_theme_overrides: bool,
     wcag_warnings: Vec<String>,
 }
 
@@ -193,6 +225,7 @@ struct PrefsPayload {
     channel: String,
     auto_update_client: bool,
     auto_update_server: bool,
+    show_button_labels: bool,
     theme_id: String,
     accent_hex: String,
     rounding: f32,
@@ -286,6 +319,7 @@ struct LauncherState {
 
     busy: bool,
     checking_updates: bool,
+    running: RunningProcesses,
     status_line: String,
     logs: Vec<String>,
     proxy: EventLoopProxy<UserEvent>,
@@ -390,13 +424,33 @@ impl LauncherState {
             server_verify: None,
             busy: false,
             checking_updates: true,
+            running: detect_running_processes(),
             status_line: "Checking for updates...".to_owned(),
             logs,
             proxy,
         };
 
         state.spawn_refresh_all(true);
+        state.spawn_process_watcher();
         state
+    }
+
+    fn spawn_process_watcher(&self) {
+        let proxy = self.proxy.clone();
+        let mut last = self.running;
+        thread::spawn(move || loop {
+            thread::sleep(std::time::Duration::from_millis(2500));
+            let cur = detect_running_processes();
+            if cur != last {
+                last = cur;
+                if proxy
+                    .send_event(UserEvent::Bg(BgEvent::ProcessState(cur)))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
     }
 
     fn push_log(&mut self, webview: &wry::WebView, line: impl Into<String>) {
@@ -449,43 +503,56 @@ impl LauncherState {
         }
 
         self.prefs.theme = self.theme.id.clone();
-        self.prefs.theme_overrides.accent_hex = Some(self.theme.colors.accent.to_hex());
-        self.prefs.theme_overrides.rounding = Some(self.theme.metrics.card_rounding);
-        self.prefs.theme_overrides.density = Some(match self.theme.metrics.density {
-            Density::Compact => "compact".to_owned(),
-            Density::Comfortable => "comfortable".to_owned(),
-        });
         if let Err(err) = self.prefs.save(&self.paths.launcher_json) {
             self.push_log(webview, format!("Failed to save launcher.json: {err}"));
         }
     }
 
+    fn send_toast(&self, webview: &wry::WebView, message: impl Into<String>, kind: &'static str) {
+        send_to_js(
+            webview,
+            &OutMsg::Toast {
+                message: message.into(),
+                kind,
+            },
+        );
+    }
+
     fn switch_profile(&mut self, webview: &wry::WebView, name: &str) {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
+        let safe = sanitize_profile_name(name);
+        if safe.is_empty() {
             return;
         }
         if is_client_or_server_running() {
-            self.push_log(webview, "Cannot switch profiles while client or server is running.");
+            let msg = "Cannot switch profiles while client or server is running.";
+            self.push_log(webview, msg);
+            self.send_toast(webview, msg, "warn");
             return;
         }
         self.save_ini_and_prefs(webview);
-        let path = profile_ini_path(&self.paths.profiles_dir, trimmed);
+        let path = profile_ini_path(&self.paths.profiles_dir, &safe);
         let mut next = if path.exists() {
             R1IniConfig::load_or_default(&path)
         } else {
             self.ini.clone()
         };
-        next.set_profile(trimmed);
+        next.set_profile(&safe);
         if let Err(err) = next.save(&self.paths.ini_path) {
             self.push_log(webview, format!("Profile switch failed: {err}"));
             return;
         }
         let _ = next.save(&path);
         self.ini = next;
-        self.active_profile = trimmed.to_string();
+        self.active_profile = safe.clone();
         self.profiles = list_profiles(&self.paths.profiles_dir);
         self.player_name = self.ini.player_name().to_string();
+        if let Some(dir_str) = self.ini.get("game_dir") {
+            let candidate = sanitize_user_path(dir_str);
+            if !candidate.as_os_str().is_empty() && candidate != self.game_dir {
+                self.game_dir = candidate;
+                self.detection = autodetect_in_dir(&self.game_dir, &self.build_registry);
+            }
+        }
         self.skip_intro = self.ini.skip_intro();
         self.close_on_launch = self.ini.close_on_launch();
         self.video_resolution = self.ini.video_resolution().to_string();
@@ -505,7 +572,40 @@ impl LauncherState {
         self.client_disable_cef = self.ini.client_disable_cef();
         self.input_raw = self.ini.input_raw();
         self.input_gamepad = self.ini.input_gamepad();
-        self.push_log(webview, format!("Switched to profile '{trimmed}'."));
+        self.push_log(webview, format!("Switched to profile '{safe}'."));
+        self.send_toast(webview, format!("Profile '{safe}' active"), "ok");
+    }
+
+    fn delete_custom_profile(&mut self, webview: &wry::WebView, name: &str) {
+        let safe = sanitize_profile_name(name);
+        if safe.eq_ignore_ascii_case("default") {
+            self.send_toast(webview, "Cannot delete the default profile.", "warn");
+            return;
+        }
+        if is_client_or_server_running() {
+            let msg = "Cannot delete profiles while client or server is running.";
+            self.push_log(webview, msg);
+            self.send_toast(webview, msg, "warn");
+            return;
+        }
+        match delete_profile(&self.paths.profiles_dir, &safe) {
+            Ok(true) => {
+                self.profiles = list_profiles(&self.paths.profiles_dir);
+                self.push_log(webview, format!("Deleted profile '{safe}'."));
+                if self.active_profile == safe {
+                    self.switch_profile(webview, "default");
+                } else {
+                    self.send_toast(webview, format!("Deleted profile '{safe}'"), "ok");
+                }
+            }
+            Ok(false) => {
+                self.send_toast(webview, format!("Profile '{safe}' not found"), "warn");
+            }
+            Err(err) => {
+                self.push_log(webview, format!("Failed to delete profile '{safe}': {err}"));
+                self.send_toast(webview, format!("Delete failed: {err}"), "bad");
+            }
+        }
     }
 
     fn set_game_dir(&mut self, webview: &wry::WebView, dir: PathBuf) {
@@ -565,11 +665,19 @@ impl LauncherState {
                     evaluate_auto_update(auto_client, auto_server, no_auto, &installed, &discovery);
                 if decision.update_client {
                     if let Some(rel) = discovery.client.as_ref() {
+                        let _ = proxy.send_event(UserEvent::Bg(BgEvent::AutoUpdateStarted(
+                            Component::Client,
+                            rel.version.clone(),
+                        )));
                         run_stage_job(&proxy, &staging_root, rel);
                     }
                 }
                 if decision.update_server {
                     if let Some(rel) = discovery.server.as_ref() {
+                        let _ = proxy.send_event(UserEvent::Bg(BgEvent::AutoUpdateStarted(
+                            Component::Server,
+                            rel.version.clone(),
+                        )));
                         run_stage_job(&proxy, &staging_root, rel);
                     }
                 }
@@ -665,6 +773,56 @@ impl LauncherState {
                 }
             }
 
+            // 3b. Client session logs (r1xo.log, rotated previous session, proxy/iips logs)
+            for fname in [
+                "r1xo.log",
+                "r1xo.log.old",
+                "r1xo-iips.log",
+                "r1xo-version.log",
+            ] {
+                for candidate in [
+                    self.paths.logs_dir.join(fname),
+                    self.paths.client_dir.join(fname),
+                ] {
+                    if let Ok(bytes) = std::fs::read(&candidate) {
+                        zip.start_file(fname, opts).map_err(|e| e.to_string())?;
+                        zip.write_all(&bytes).map_err(|e| e.to_string())?;
+                        count += 1;
+                        break;
+                    }
+                }
+            }
+
+            // 3c. Most recent client crash summary (.txt, not raw .dmp)
+            let dumps_dir = self.paths.client_dir.join("minidumps");
+            if let Ok(entries) = std::fs::read_dir(&dumps_dir) {
+                let mut newest_txt: Option<(std::time::SystemTime, PathBuf)> = None;
+                for ent in entries.flatten() {
+                    let path = ent.path();
+                    if path.extension().and_then(|e| e.to_str()) == Some("txt") {
+                        if let Ok(meta) = std::fs::metadata(&path) {
+                            if let Ok(mtime) = meta.modified() {
+                                if newest_txt.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+                                    newest_txt = Some((mtime, path));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((_, crash_txt)) = newest_txt {
+                    if let Ok(bytes) = std::fs::read(&crash_txt) {
+                        let name = crash_txt
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("latest-crash.txt");
+                        zip.start_file(format!("minidumps/{name}"), opts)
+                            .map_err(|e| e.to_string())?;
+                        zip.write_all(&bytes).map_err(|e| e.to_string())?;
+                        count += 1;
+                    }
+                }
+            }
+
             // 4. Most recent server qconsole.log (if present under server/data/home/)
             let home_dir = self.paths.server_dir.join("data").join("home");
             if let Ok(entries) = std::fs::read_dir(&home_dir) {
@@ -696,18 +854,8 @@ impl LauncherState {
             Ok(n) => {
                 self.status_line = format!("Exported {n} support log file(s) to {}", zip_path.display());
                 self.push_log(webview, self.status_line.clone());
-                #[cfg(target_os = "windows")]
-                {
-                    let _ = std::process::Command::new("explorer")
-                        .arg(format!("/select,{}", zip_path.display()))
-                        .spawn();
-                }
-                #[cfg(target_os = "linux")]
-                {
-                    let _ = std::process::Command::new("xdg-open")
-                        .arg(&self.paths.root)
-                        .spawn();
-                }
+                self.send_toast(webview, format!("Exported {n} support log(s)"), "ok");
+                reveal_file_in_os(&zip_path, &self.paths.root);
             }
             Err(err) => {
                 self.status_line = format!("Support log export failed: {err}");
@@ -729,6 +877,7 @@ impl LauncherState {
         };
         self.save_ini_and_prefs(webview);
         self.busy = true;
+        send_to_js(webview, &OutMsg::ExpandLog);
         self.push_log(webview, "Preparing game folder and starting client...");
 
         let opts = ClientLaunchOptions {
@@ -792,10 +941,14 @@ impl LauncherState {
     }
 
     fn spawn_launch_server(&mut self, webview: &wry::WebView) {
+        self.save_ini_and_prefs(webview);
         self.busy = true;
+        send_to_js(webview, &OutMsg::ExpandLog);
         self.push_log(webview, "Starting staged dedicated server...");
         let opts = ServerLaunchOptions {
             server_dir: self.paths.server_dir.clone(),
+            game_dir: self.game_dir.is_dir().then(|| self.game_dir.clone()),
+            master: non_empty(&self.master),
             exe_name: None,
             extra_args: Vec::new(),
             wine_bin: self.cli.wine.clone(),
@@ -821,6 +974,44 @@ impl LauncherState {
                     message: format!("Server launch failed: {err}"),
                 }));
             }
+        });
+    }
+
+    fn spawn_stop_client(&mut self, webview: &wry::WebView) {
+        self.busy = true;
+        self.push_log(webview, "Stopping client and local backend...");
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let msg = match stop_client_processes() {
+                Ok(lines) => {
+                    for l in &lines {
+                        let _ = proxy.send_event(UserEvent::Bg(BgEvent::Log(l.clone())));
+                    }
+                    lines.last().cloned().unwrap_or_else(|| "Client stopped.".to_owned())
+                }
+                Err(err) => format!("Failed to stop client: {err}"),
+            };
+            let procs = detect_running_processes();
+            let _ = proxy.send_event(UserEvent::Bg(BgEvent::StopDone { message: msg, procs }));
+        });
+    }
+
+    fn spawn_stop_server(&mut self, webview: &wry::WebView) {
+        self.busy = true;
+        self.push_log(webview, "Stopping dedicated server...");
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let msg = match stop_server_processes() {
+                Ok(lines) => {
+                    for l in &lines {
+                        let _ = proxy.send_event(UserEvent::Bg(BgEvent::Log(l.clone())));
+                    }
+                    lines.last().cloned().unwrap_or_else(|| "Dedicated server stopped.".to_owned())
+                }
+                Err(err) => format!("Failed to stop server: {err}"),
+            };
+            let procs = detect_running_processes();
+            let _ = proxy.send_event(UserEvent::Bg(BgEvent::StopDone { message: msg, procs }));
         });
     }
 
@@ -870,13 +1061,20 @@ impl LauncherState {
             })
             .collect();
 
+        let has_theme_overrides = self.prefs.theme_overrides.accent_hex.is_some()
+            || self.prefs.theme_overrides.rounding.is_some()
+            || self.prefs.theme_overrides.density.is_some();
+
         StatePayload {
             version: env!("R1_VERSION"),
             channel: env!("R1_BUILD_CHANNEL"),
             busy: self.busy,
             checking_updates: self.checking_updates,
             status_line: self.status_line.clone(),
+            staging_dir: self.paths.root.to_string_lossy().to_string(),
             server_available,
+            client_running: self.running.client,
+            server_running: self.running.server,
             profiles: self.profiles.clone(),
             active_profile: self.active_profile.clone(),
             config: ConfigPayload {
@@ -906,6 +1104,7 @@ impl LauncherState {
                 channel: self.prefs.channel.clone(),
                 auto_update_client: self.prefs.auto_update_client,
                 auto_update_server: self.prefs.auto_update_server,
+                show_button_labels: self.prefs.show_button_labels,
                 theme_id: self.theme.id.clone(),
                 accent_hex: self.theme.colors.accent.to_hex(),
                 rounding: self.theme.metrics.card_rounding,
@@ -941,6 +1140,8 @@ impl LauncherState {
             },
             themes,
             active_theme_css: self.theme.to_css_vars(),
+            theme_dark: self.theme.dark,
+            has_theme_overrides,
             wcag_warnings: self.theme.wcag_warnings(),
         }
     }
@@ -954,7 +1155,7 @@ impl LauncherState {
         );
     }
 
-    fn handle_ipc(&mut self, webview: &wry::WebView, raw: &str) {
+    fn handle_ipc(&mut self, window: &tao::window::Window, webview: &wry::WebView, raw: &str) {
         let msg: InMsg = match serde_json::from_str(raw) {
             Ok(m) => m,
             Err(err) => {
@@ -976,27 +1177,68 @@ impl LauncherState {
                     dlg = dlg.set_directory(&self.game_dir);
                 }
                 if let Some(dir) = dlg.pick_folder() {
-                    self.set_game_dir(webview, dir);
+                    let clean = sanitize_user_path(&dir.to_string_lossy());
+                    self.set_game_dir(webview, clean);
                 }
                 self.emit_state(webview);
             }
             InMsg::SetGameDir { path } => {
-                let p = PathBuf::from(path.trim());
+                let p = sanitize_user_path(&path);
                 self.set_game_dir(webview, p);
                 self.emit_state(webview);
             }
             InMsg::RecheckGame => {
                 self.detection = autodetect_in_dir(&self.game_dir, &self.build_registry);
-                self.push_log(webview, "Re-checked retail game executable.");
+                let msg = match &self.detection {
+                    DetectionResult::Verified { spec, .. } => {
+                        self.send_toast(webview, format!("Verified retail {}", spec.version_label), "ok");
+                        format!("Re-checked: verified retail {} ({}).", spec.version_label, spec.build_number)
+                    }
+                    DetectionResult::RejectedOnly { .. } => {
+                        self.send_toast(webview, "Executable rejected (unpacked or modified)", "bad");
+                        "Re-checked: unpacked or modified executable rejected.".to_owned()
+                    }
+                    DetectionResult::NotFound => {
+                        self.send_toast(webview, "No retail CoDOL executable found", "warn");
+                        "Re-checked: no retail CoDOL executable found.".to_owned()
+                    }
+                };
+                self.push_log(webview, msg);
                 self.emit_state(webview);
+            }
+            InMsg::AutoFindGame => {
+                if let Some(found) = scan_common_game_dirs(&self.build_registry) {
+                    self.set_game_dir(webview, found);
+                    self.send_toast(webview, "Found retail 3.19.26.22 installation", "ok");
+                } else {
+                    self.push_log(webview, "Auto-detect did not find a retail 3.19.26.22 folder in common locations.");
+                    self.send_toast(webview, "No retail install found automatically", "warn");
+                }
+                self.emit_state(webview);
+            }
+            InMsg::OpenDir { target } => {
+                let dir = match target {
+                    OpenDirTarget::Game => self.game_dir.clone(),
+                    OpenDirTarget::Staging => self.paths.root.clone(),
+                    OpenDirTarget::Logs => self.paths.logs_dir.clone(),
+                };
+                if dir.is_dir() {
+                    open_dir_in_os(&dir);
+                } else {
+                    self.send_toast(webview, format!("Folder does not exist: {}", dir.display()), "warn");
+                }
             }
             InMsg::SelectProfile { name } | InMsg::CreateProfile { name } => {
                 self.switch_profile(webview, &name);
                 self.emit_state(webview);
             }
+            InMsg::DeleteProfile { name } => {
+                self.delete_custom_profile(webview, &name);
+                self.emit_state(webview);
+            }
             InMsg::SaveConfig { patch } => {
                 if let Some(v) = patch.player_name {
-                    self.player_name = v;
+                    self.player_name = sanitize_player_name(&v);
                 }
                 if let Some(v) = patch.skip_intro {
                     self.skip_intro = v;
@@ -1064,6 +1306,9 @@ impl LauncherState {
                 if let Some(v) = patch.auto_update_server {
                     self.prefs.auto_update_server = v;
                 }
+                if let Some(v) = patch.show_button_labels {
+                    self.prefs.show_button_labels = v;
+                }
                 self.save_ini_and_prefs(webview);
                 self.emit_state(webview);
             }
@@ -1075,18 +1320,36 @@ impl LauncherState {
                 self.spawn_launch_server(webview);
                 self.emit_state(webview);
             }
+            InMsg::StopClient => {
+                self.spawn_stop_client(webview);
+                self.emit_state(webview);
+            }
+            InMsg::StopServer => {
+                self.spawn_stop_server(webview);
+                self.emit_state(webview);
+            }
             InMsg::CheckUpdates => {
+                if self.checking_updates {
+                    return;
+                }
                 self.checking_updates = true;
                 self.push_log(webview, "Checking releases and master metadata...");
                 self.spawn_refresh_all(false);
                 self.emit_state(webview);
             }
             InMsg::InstallRelease { component } => {
+                if self.busy {
+                    self.send_toast(webview, "Another task is already in progress.", "warn");
+                    return;
+                }
                 self.spawn_stage_component(webview, component.into());
                 self.emit_state(webview);
             }
             InMsg::VerifyRelease { component } => {
-                self.spawn_verify(component.into());
+                let comp: Component = component.into();
+                self.push_log(webview, format!("Verifying {comp} files..."));
+                self.spawn_verify(comp);
+                self.emit_state(webview);
             }
             InMsg::ExportSupportLogs => {
                 self.export_support_logs(webview);
@@ -1098,31 +1361,55 @@ impl LauncherState {
                 rounding,
                 density,
             } => {
-                if id != self.theme.id {
+                let switching_preset = id != self.theme.id;
+                if switching_preset {
                     self.theme = self.registry.get_or_default(&id);
+                    self.prefs.theme_overrides = ThemeOverrides::default();
                 }
                 if let Some(hex_str) = accent_hex {
                     if let Ok(hex) = HexColor::from_hex(&hex_str) {
-                        self.theme.colors.accent = hex;
-                        self.theme.colors.logo_accent = hex;
-                        self.theme.colors.select_line = hex;
+                        self.theme.apply_accent(hex);
+                        self.prefs.theme_overrides.accent_hex = Some(hex.to_hex());
                     }
                 }
                 if let Some(r) = rounding {
-                    self.theme.metrics.card_rounding = r.clamp(0.0, 16.0);
-                    self.theme.metrics.button_rounding =
-                        (self.theme.metrics.card_rounding * 0.75).max(0.0);
-                    self.theme.metrics.input_rounding =
-                        (self.theme.metrics.card_rounding * 0.75).max(0.0);
+                    let clamped = r.clamp(0.0, 12.0);
+                    self.theme.metrics.card_rounding = clamped;
+                    self.theme.metrics.button_rounding = (clamped * 0.5).max(0.0);
+                    self.theme.metrics.input_rounding = clamped;
+                    self.prefs.theme_overrides.rounding = Some(clamped);
                 }
                 if let Some(d) = density {
-                    self.theme.metrics.density = if d.eq_ignore_ascii_case("compact") {
+                    let is_compact = d.eq_ignore_ascii_case("compact");
+                    self.theme.metrics.density = if is_compact {
                         Density::Compact
                     } else {
                         Density::Comfortable
                     };
+                    self.prefs.theme_overrides.density = Some(if is_compact {
+                        "compact".to_owned()
+                    } else {
+                        "comfortable".to_owned()
+                    });
                 }
+                window.set_theme(Some(if self.theme.dark {
+                    WindowTheme::Dark
+                } else {
+                    WindowTheme::Light
+                }));
                 self.save_ini_and_prefs(webview);
+                self.emit_state(webview);
+            }
+            InMsg::ResetTheme => {
+                self.prefs.theme_overrides = ThemeOverrides::default();
+                self.theme = self.registry.get_or_default(&self.theme.id);
+                window.set_theme(Some(if self.theme.dark {
+                    WindowTheme::Dark
+                } else {
+                    WindowTheme::Light
+                }));
+                self.save_ini_and_prefs(webview);
+                self.send_toast(webview, format!("Reset '{}' to preset defaults", self.theme.name), "ok");
                 self.emit_state(webview);
             }
             InMsg::SaveCustomTheme { id } => {
@@ -1133,20 +1420,23 @@ impl LauncherState {
                     custom.name = trimmed.to_string();
                 }
                 match self.registry.save_custom(&self.paths.themes_dir, custom.clone()) {
-                    Ok(()) => {
+                    Ok(saved_id) => {
+                        custom.id = saved_id.clone();
                         self.theme = custom;
+                        self.prefs.theme_overrides = ThemeOverrides::default();
                         self.save_ini_and_prefs(webview);
                         self.push_log(
                             webview,
                             format!(
-                                "Saved custom theme '{}.toml' to {}",
-                                self.theme.id,
+                                "Saved custom theme '{saved_id}.toml' to {}",
                                 self.paths.themes_dir.display()
                             ),
                         );
+                        self.send_toast(webview, format!("Saved theme '{saved_id}.toml'"), "ok");
                     }
                     Err(err) => {
                         self.push_log(webview, format!("Failed to save theme: {err}"));
+                        self.send_toast(webview, format!("Save failed: {err}"), "bad");
                     }
                 }
                 self.emit_state(webview);
@@ -1160,10 +1450,18 @@ impl LauncherState {
                 self.push_log(webview, line);
                 false
             }
+            BgEvent::AutoUpdateStarted(comp, version) => {
+                self.busy = true;
+                self.push_log(webview, format!("Auto-updating {comp} to {version}..."));
+                self.emit_state(webview);
+                false
+            }
             BgEvent::DiscoveryDone(disc) => {
                 self.checking_updates = false;
                 self.discovery = *disc;
-                self.status_line = "Ready".to_owned();
+                if !self.busy {
+                    self.status_line = "Ready".to_owned();
+                }
                 self.emit_state(webview);
                 false
             }
@@ -1215,9 +1513,25 @@ impl LauncherState {
                 message,
             } => {
                 self.busy = false;
+                self.running = detect_running_processes();
                 self.push_log(webview, message);
                 self.emit_state(webview);
                 ok && close_after
+            }
+            BgEvent::ProcessState(procs) => {
+                if self.running != procs {
+                    self.running = procs;
+                    self.emit_state(webview);
+                }
+                false
+            }
+            BgEvent::StopDone { message, procs } => {
+                self.busy = false;
+                self.running = procs;
+                self.status_line = message.clone();
+                self.send_toast(webview, message, "ok");
+                self.emit_state(webview);
+                false
             }
         }
     }
@@ -1301,11 +1615,14 @@ fn resolve_game_dir(
     registry: &BuildRegistry,
 ) -> PathBuf {
     if let Some(dir) = cli.effective_game_dir() {
-        return dir;
+        let clean = sanitize_user_path(&dir.to_string_lossy());
+        if !clean.as_os_str().is_empty() {
+            return clean;
+        }
     }
-    if let Some(ini_dir) = ini.get("game_dir").map(str::trim).filter(|s| !s.is_empty()) {
-        let candidate = PathBuf::from(ini_dir);
-        if candidate.is_dir() {
+    if let Some(ini_dir) = ini.get("game_dir") {
+        let candidate = sanitize_user_path(ini_dir);
+        if !candidate.as_os_str().is_empty() && candidate.is_dir() {
             return candidate;
         }
     }
@@ -1330,15 +1647,14 @@ fn resolve_game_dir(
 fn apply_theme_overrides(theme: &mut ThemePack, prefs: &LauncherPrefs) {
     if let Some(hex_str) = prefs.theme_overrides.accent_hex.as_deref() {
         if let Ok(hex) = HexColor::from_hex(hex_str) {
-            theme.colors.accent = hex;
-            theme.colors.logo_accent = hex;
-            theme.colors.select_line = hex;
+            theme.apply_accent(hex);
         }
     }
     if let Some(r) = prefs.theme_overrides.rounding {
-        theme.metrics.card_rounding = r.clamp(0.0, 16.0);
-        theme.metrics.button_rounding = (theme.metrics.card_rounding * 0.75).max(0.0);
-        theme.metrics.input_rounding = (theme.metrics.card_rounding * 0.75).max(0.0);
+        let clamped = r.clamp(0.0, 12.0);
+        theme.metrics.card_rounding = clamped;
+        theme.metrics.button_rounding = (clamped * 0.5).max(0.0);
+        theme.metrics.input_rounding = clamped;
     }
     if let Some(d) = prefs.theme_overrides.density.as_deref() {
         theme.metrics.density = if d.eq_ignore_ascii_case("compact") {
@@ -1404,22 +1720,94 @@ fn load_window_icon() -> Option<Icon> {
     Icon::from_rgba(rgba, info.width, info.height).ok()
 }
 
+fn open_dir_in_os(dir: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(dir).spawn();
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
+}
+
+fn reveal_file_in_os(file_path: &Path, fallback_dir: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = fallback_dir;
+        let escaped = file_path.display().to_string().replace('"', "");
+        let _ = std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{escaped}\""))
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = fallback_dir;
+        let _ = std::process::Command::new("open")
+            .arg("-R")
+            .arg(file_path)
+            .spawn();
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let _ = file_path;
+        let _ = std::process::Command::new("xdg-open")
+            .arg(fallback_dir)
+            .spawn();
+    }
+}
+
 fn send_to_js(webview: &wry::WebView, msg: &OutMsg) {
     if let Ok(json) = serde_json::to_string(msg) {
-        let script = format!("window.__r1xoReceive && window.__r1xoReceive({json});");
+        let safe_json = json
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029");
+        let script = format!("window.__r1xoReceive && window.__r1xoReceive({safe_json});");
         let _ = webview.evaluate_script(&script);
     }
 }
+
+const DEFAULT_WIN_W: f64 = 680.0;
+const DEFAULT_WIN_H: f64 = 680.0;
+const MIN_WIN_W: f64 = 520.0;
+const MIN_WIN_H: f64 = 480.0;
+const MAX_WIN_W: f64 = 2400.0;
+const MAX_WIN_H: f64 = 1600.0;
 
 pub fn run_gui(cli: CliArgs, paths: StagingPaths) -> Result<(), String> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
+    let mut state = LauncherState::new(cli, paths, proxy);
+    let init_w = state
+        .prefs
+        .window_width
+        .map(f64::from)
+        .unwrap_or(DEFAULT_WIN_W)
+        .clamp(MIN_WIN_W, MAX_WIN_W);
+    let init_h = state
+        .prefs
+        .window_height
+        .map(f64::from)
+        .unwrap_or(DEFAULT_WIN_H)
+        .clamp(MIN_WIN_H, MAX_WIN_H);
+    let init_theme = if state.theme.dark {
+        WindowTheme::Dark
+    } else {
+        WindowTheme::Light
+    };
+    let bg = state.theme.colors.bg_top.0;
+
     let mut wb = WindowBuilder::new()
         .with_title(format!("r1xo launcher {}", env!("R1_VERSION")))
-        .with_inner_size(LogicalSize::new(640.0, 620.0))
-        .with_min_inner_size(LogicalSize::new(560.0, 500.0))
-        .with_theme(Some(WindowTheme::Dark));
+        .with_inner_size(LogicalSize::new(init_w, init_h))
+        .with_min_inner_size(LogicalSize::new(MIN_WIN_W, MIN_WIN_H))
+        .with_theme(Some(init_theme));
     if let Some(icon) = load_window_icon() {
         wb = wb.with_window_icon(Some(icon));
     }
@@ -1427,37 +1815,49 @@ pub fn run_gui(cli: CliArgs, paths: StagingPaths) -> Result<(), String> {
         .build(&event_loop)
         .map_err(|e| format!("failed to create window: {e}"))?;
 
-    let webview_data_dir = paths.root.join("webview");
+    let webview_data_dir = state.paths.root.join("webview");
     let _ = std::fs::create_dir_all(&webview_data_dir);
     let mut web_context = WebContext::new(Some(webview_data_dir));
 
-    let ipc_proxy = proxy.clone();
+    let ipc_proxy = state.proxy.clone();
     let webview = WebViewBuilder::with_web_context(&mut web_context)
         .with_html(build_embedded_html())
-        .with_background_color((13, 13, 17, 255))
+        .with_background_color((bg[0], bg[1], bg[2], 255))
+        .with_devtools(cfg!(debug_assertions))
         .with_ipc_handler(move |req| {
             let _ = ipc_proxy.send_event(UserEvent::Ipc(req.body().to_string()));
         })
         .build(&window)
         .map_err(|e| format!("failed to create WebView: {e}"))?;
 
-    let mut state = LauncherState::new(cli, paths, proxy);
-
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
 
         match event {
             Event::WindowEvent {
+                event: WindowEvent::Resized(phys_size),
+                ..
+            } => {
+                let scale = window.scale_factor();
+                let logical: LogicalSize<f64> = phys_size.to_logical(scale);
+                if logical.width >= MIN_WIN_W && logical.height >= MIN_WIN_H {
+                    state.prefs.window_width = Some(logical.width.round() as u32);
+                    state.prefs.window_height = Some(logical.height.round() as u32);
+                }
+            }
+            Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                let _ = state.prefs.save(&state.paths.launcher_json);
                 *control_flow = ControlFlow::Exit;
             }
             Event::UserEvent(UserEvent::Ipc(raw)) => {
-                state.handle_ipc(&webview, &raw);
+                state.handle_ipc(&window, &webview, &raw);
             }
             Event::UserEvent(UserEvent::Bg(bg)) => {
                 if state.handle_bg(&webview, bg) {
+                    let _ = state.prefs.save(&state.paths.launcher_json);
                     *control_flow = ControlFlow::Exit;
                 }
             }

@@ -1162,14 +1162,6 @@ pub fn save_installed_state(staging_root: &Path, state: &InstalledState) -> Resu
     Ok(())
 }
 
-fn sanitize_asset_filename(name: &str) -> &str {
-    Path::new(name)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .unwrap_or("release.zip")
-}
-
 /// Downloads and SHA-256-verifies a launcher update zip into
 /// `<staging>/downloads/<filename>` without overwriting the running binary.
 pub fn download_launcher_update<F>(
@@ -1187,16 +1179,16 @@ where
         .filter(|s| is_valid_sha256_hex(s))
         .ok_or_else(|| ReleaseError::MissingDigest(release.asset.name.clone()))?;
 
-    let safe_name = sanitize_asset_filename(&release.asset.name);
+    let safe_name = crate::paths::sanitize_asset_filename(&release.asset.name);
     let downloads_dir = staging_root.join("downloads");
     let part_path = downloads_dir.join(format!("{safe_name}.part"));
-    let final_path = downloads_dir.join(safe_name);
+    let final_path = downloads_dir.join(&safe_name);
 
     stream_download_and_verify(
         &release.asset.url,
         &part_path,
         Component::Launcher,
-        safe_name,
+        &safe_name,
         Some(expected),
         &mut on_progress,
     )?;
@@ -1236,7 +1228,7 @@ where
         ));
     }
 
-    let safe_name = sanitize_asset_filename(&release.asset.name);
+    let safe_name = crate::paths::sanitize_asset_filename(&release.asset.name);
     let downloads_dir = staging_root.join("downloads");
     let part_path = downloads_dir.join(format!("{safe_name}.part"));
     let unpack_dir = downloads_dir.join(format!("unpack_{}", release.component));
@@ -1246,14 +1238,14 @@ where
         &release.asset.url,
         &part_path,
         release.component,
-        safe_name,
+        &safe_name,
         release.asset.sha256.as_deref(),
         &mut on_progress,
     )?;
 
     on_progress(DownloadProgress {
         component: release.component,
-        filename: safe_name.to_string(),
+        filename: safe_name.clone(),
         downloaded_bytes: release.asset.size.unwrap_or(0),
         total_bytes: release.asset.size,
         stage: DownloadStage::Extracting,

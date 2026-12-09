@@ -8,6 +8,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::paths::sanitize_filename_stem;
+
 const BUILTIN_DEFAULT_TOML: &str = include_str!("../themes/default.toml");
 const BUILTIN_ANON_TOML: &str = include_str!("../themes/anon.toml");
 
@@ -33,6 +35,22 @@ impl HexColor {
 
     pub fn to_hex(self) -> String {
         format!("#{:02x}{:02x}{:02x}", self.0[0], self.0[1], self.0[2])
+    }
+
+    pub fn to_rgba(self, alpha: f32) -> String {
+        format!("rgba({}, {}, {}, {:.2})", self.0[0], self.0[1], self.0[2], alpha)
+    }
+
+    pub fn mix(self, other: HexColor, t: f32) -> HexColor {
+        let t = t.clamp(0.0, 1.0);
+        let blend = |a: u8, b: u8| -> u8 {
+            ((f32::from(a) * (1.0 - t)) + (f32::from(b) * t)).round().clamp(0.0, 255.0) as u8
+        };
+        HexColor([
+            blend(self.0[0], other.0[0]),
+            blend(self.0[1], other.0[1]),
+            blend(self.0[2], other.0[2]),
+        ])
     }
 
     pub fn relative_luminance(self) -> f32 {
@@ -165,18 +183,64 @@ impl ThemePack {
         toml::to_string_pretty(self).map_err(|e| format!("failed to serialize theme: {e}"))
     }
 
+    /// Applies a user-chosen accent color across accent, wordmark, active selection,
+    /// and primary button states while preserving WCAG AA text contrast.
+    pub fn apply_accent(&mut self, accent: HexColor) {
+        let black = HexColor::new(0x0d, 0x0d, 0x11);
+        let white = HexColor::new(0xff, 0xff, 0xff);
+
+        self.colors.accent = accent;
+        self.colors.logo_accent = accent;
+        self.colors.select_line = accent;
+        self.colors.select = self.colors.panel.mix(accent, if self.dark { 0.22 } else { 0.16 });
+
+        // Derive primary button fill from the accent, stepping slightly darker when
+        // needed so either white or near-black text reaches WCAG AA (>= 4.5:1).
+        let mut primary = accent.mix(black, 0.14);
+        if contrast_ratio(white, primary) < 4.5 && contrast_ratio(black, primary) < 4.5 {
+            for step in 1..=12 {
+                let candidate = accent.mix(black, 0.14 + (step as f32) * 0.05);
+                primary = candidate;
+                if contrast_ratio(white, primary) >= 4.5 {
+                    break;
+                }
+            }
+        }
+        let primary_hot = primary.mix(white, 0.08);
+        let primary_down = primary.mix(black, 0.22);
+
+        let cr_white = contrast_ratio(white, primary);
+        let cr_black = contrast_ratio(black, primary);
+        let primary_text = if cr_white >= 4.5 || cr_white >= cr_black {
+            white
+        } else {
+            black
+        };
+
+        self.colors.primary = primary;
+        self.colors.primary_hot = primary_hot;
+        self.colors.primary_down = primary_down;
+        self.colors.primary_text = primary_text;
+    }
+
     /// Check key text (>= 4.5:1) and UI border/accent (>= 3.0:1) pairs.
     pub fn wcag_warnings(&self) -> Vec<String> {
         let c = &self.colors;
         let text_pairs = [
             ("text on panel", c.text, c.panel),
+            ("secondary text on panel", c.text_secondary, c.panel),
             ("text in input field", c.text, c.field),
             ("dim text on panel", c.text_dim, c.panel),
+            ("dim text on field", c.text_dim, c.field),
             ("primary button text", c.primary_text, c.primary),
+            ("ok text on panel", c.ok, c.panel),
+            ("warn text on panel", c.warn, c.panel),
+            ("bad text on panel", c.bad, c.panel),
         ];
         let ui_pairs = [
             ("panel border on bg", c.border, c.bg_top),
             ("input border on panel", c.field_line, c.panel),
+            ("secondary border on panel", c.secondary_line, c.panel),
             ("accent on panel", c.accent, c.panel),
         ];
 
@@ -201,6 +265,11 @@ impl ThemePack {
         let c = &self.colors;
         let m = &self.metrics;
         let mut css = String::from(":root {\n");
+        let _ = writeln!(
+            css,
+            "  color-scheme: {};",
+            if self.dark { "dark" } else { "light" }
+        );
         let pairs = [
             ("--bg-top", c.bg_top.to_hex()),
             ("--bg-bottom", c.bg_bottom.to_hex()),
@@ -213,6 +282,8 @@ impl ThemePack {
             ("--select", c.select.to_hex()),
             ("--select-line", c.select_line.to_hex()),
             ("--accent", c.accent.to_hex()),
+            ("--accent-soft", c.accent.to_rgba(0.14)),
+            ("--accent-border", c.accent.to_rgba(0.42)),
             ("--logo-accent", c.logo_accent.to_hex()),
             ("--primary", c.primary.to_hex()),
             ("--primary-hot", c.primary_hot.to_hex()),
@@ -227,17 +298,23 @@ impl ThemePack {
             ("--text-dim", c.text_dim.to_hex()),
             ("--text-faint", c.text_faint.to_hex()),
             ("--ok", c.ok.to_hex()),
+            ("--ok-soft", c.ok.to_rgba(0.14)),
+            ("--ok-border", c.ok.to_rgba(0.38)),
             ("--bad", c.bad.to_hex()),
+            ("--bad-soft", c.bad.to_rgba(0.14)),
+            ("--bad-border", c.bad.to_rgba(0.38)),
             ("--warn", c.warn.to_hex()),
+            ("--warn-soft", c.warn.to_rgba(0.14)),
+            ("--warn-border", c.warn.to_rgba(0.38)),
         ];
         for (k, v) in pairs {
-            let _ = writeln!(css, "{k}: {v};");
+            let _ = writeln!(css, "  {k}: {v};");
         }
-        let _ = writeln!(css, "--card-rounding: {:.1}px;", m.card_rounding.clamp(0.0, 24.0));
-        let _ = writeln!(css, "--button-rounding: {:.1}px;", m.button_rounding.clamp(0.0, 24.0));
-        let _ = writeln!(css, "--input-rounding: {:.1}px;", m.input_rounding.clamp(0.0, 24.0));
-        let _ = writeln!(css, "--border-width: {:.1}px;", m.border_width.clamp(1.0, 3.0));
-        let _ = writeln!(css, "--font-scale: {:.2};", m.font_scale.clamp(0.8, 1.5));
+        let _ = writeln!(css, "  --card-rounding: {:.1}px;", m.card_rounding.clamp(0.0, 24.0));
+        let _ = writeln!(css, "  --button-rounding: {:.1}px;", m.button_rounding.clamp(0.0, 24.0));
+        let _ = writeln!(css, "  --input-rounding: {:.1}px;", m.input_rounding.clamp(0.0, 24.0));
+        let _ = writeln!(css, "  --border-width: {:.1}px;", m.border_width.clamp(1.0, 3.0));
+        let _ = writeln!(css, "  --font-scale: {:.2};", m.font_scale.clamp(0.8, 1.5));
         let _ = writeln!(css, "  --density-pad: {}px;\n}}", m.density.spacing_px());
         css
     }
@@ -304,21 +381,18 @@ impl ThemeRegistry {
         self.packs.values().collect()
     }
 
-    pub fn save_custom(&mut self, dir: &Path, pack: ThemePack) -> Result<(), String> {
+    pub fn save_custom(&mut self, dir: &Path, mut pack: ThemePack) -> Result<String, String> {
         fs::create_dir_all(dir).map_err(|e| format!("create themes dir: {e}"))?;
-        let safe_id: String = pack
-            .id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
+        let safe_id = sanitize_filename_stem(&pack.id, "", 48);
         if safe_id.is_empty() {
             return Err("theme id must contain alphanumeric characters".to_owned());
         }
+        pack.id = safe_id.clone();
         let path = dir.join(format!("{safe_id}.toml"));
         let content = pack.export_toml()?;
         fs::write(&path, content).map_err(|e| format!("write {}: {e}", path.display()))?;
-        self.packs.insert(pack.id.clone(), pack);
-        Ok(())
+        self.packs.insert(safe_id.clone(), pack);
+        Ok(safe_id)
     }
 }
 
@@ -333,12 +407,15 @@ mod tests {
         assert!(def.dark);
         assert_eq!(def.colors.accent, HexColor::new(0x2f, 0x80, 0xff));
         assert!(def.wcag_warnings().is_empty(), "default warnings: {:?}", def.wcag_warnings());
-        assert!(def.to_css_vars().contains("--accent: #2f80ff;"));
+        let def_css = def.to_css_vars();
+        assert!(def_css.contains("--accent: #2f80ff;"));
+        assert!(def_css.contains("color-scheme: dark;"));
 
         let anon = ThemePack::builtin_anon();
         assert_eq!(anon.id, "anon");
         assert!(!anon.dark);
         assert!(anon.wcag_warnings().is_empty(), "anon warnings: {:?}", anon.wcag_warnings());
+        assert!(anon.to_css_vars().contains("color-scheme: light;"));
     }
 
     #[test]
@@ -353,5 +430,12 @@ mod tests {
         let reparsed = ThemePack::from_toml(&exported).unwrap();
         assert_eq!(reparsed.colors.primary, def.colors.primary);
         assert_eq!(reparsed.metrics.card_rounding, def.metrics.card_rounding);
+
+        let mut custom = ThemePack::builtin_default();
+        let magenta = HexColor::from_hex("#d946ef").unwrap();
+        custom.apply_accent(magenta);
+        assert_eq!(custom.colors.accent, magenta);
+        assert_ne!(custom.colors.primary, def.colors.primary);
+        assert!(contrast_ratio(custom.colors.primary_text, custom.colors.primary) >= 4.5);
     }
 }
