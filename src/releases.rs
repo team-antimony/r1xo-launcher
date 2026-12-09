@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const DEFAULT_RELEASES_BASE_URL: &str = "https://releases.imaginary.network";
+pub const GITHUB_LAUNCHER_REPO: &str = "team-antimony/r1xo-launcher";
 pub const GITHUB_CLIENT_REPO: &str = "team-antimony/r1xo-client";
 pub const GITHUB_SERVER_REPO: &str = "team-antimony/r1xo-server";
 const GITHUB_API_BASE: &str = "https://api.github.com/repos";
@@ -885,8 +886,10 @@ fn discover_from_r2_manifest(manifest_url: Option<&str>, channel: ReleaseChannel
 }
 
 /// Discovers launcher, client, and server releases from the latest tagged GitHub
-/// Releases (`team-antimony/r1xo-client` and `team-antimony/r1xo-server`), falling
-/// back to the Cloudflare R2 channel manifest if GitHub is unreachable or rate-limited.
+/// Releases (`team-antimony/r1xo-launcher`, `team-antimony/r1xo-client`, and
+/// `team-antimony/r1xo-server`), falling back to `r1xo-client` for the launcher
+/// until `r1xo-launcher` has a tagged release and to the Cloudflare R2 channel
+/// manifest if GitHub is unreachable or rate-limited.
 /// An explicit `--manifest-url` / `R1XO_MANIFEST_URL` override uses that manifest directly.
 /// Offline-safe: never panics if unreachable.
 pub fn discover_releases(manifest_url: Option<&str>, channel: ReleaseChannel) -> DiscoveryResult {
@@ -898,21 +901,37 @@ pub fn discover_releases(manifest_url: Option<&str>, channel: ReleaseChannel) ->
     let target = current_platform_target();
     let mut gh_ok = false;
 
+    let mut launcher_err: Option<String> = None;
+    match fetch_github_release(GITHUB_LAUNCHER_REPO, channel) {
+        Ok((rel, sums)) => {
+            gh_ok = true;
+            let (launcher, _, _) =
+                parse_github_release_for_components(&rel, &sums, channel, target);
+            out.launcher = launcher;
+            if out.launcher.is_none() {
+                launcher_err = Some(format!(
+                    "No launcher build in {} {} for target '{target}'",
+                    GITHUB_LAUNCHER_REPO, rel.tag_name
+                ));
+            }
+        }
+        Err(err) => {
+            launcher_err = Some(format!("GitHub launcher release check failed ({err})"));
+        }
+    }
+
     match fetch_github_release(GITHUB_CLIENT_REPO, channel) {
         Ok((rel, sums)) => {
             gh_ok = true;
-            let (launcher, client, _) =
+            let (client_launcher, client, _) =
                 parse_github_release_for_components(&rel, &sums, channel, target);
-            out.launcher = launcher;
-            out.client = client;
             if out.launcher.is_none() {
-                let msg = format!(
-                    "No launcher build in {} {} for target '{target}'",
-                    GITHUB_CLIENT_REPO, rel.tag_name
-                );
-                out.launcher_error = Some(msg.clone());
-                out.warnings.push(msg);
+                if let Some(fallback_launcher) = client_launcher {
+                    out.launcher = Some(fallback_launcher);
+                    launcher_err = None;
+                }
             }
+            out.client = client;
             if out.client.is_none() {
                 let msg = format!(
                     "No client archive in {} {}",
@@ -924,8 +943,14 @@ pub fn discover_releases(manifest_url: Option<&str>, channel: ReleaseChannel) ->
         }
         Err(err) => {
             let msg = format!("GitHub client release check failed ({err})");
-            out.launcher_error = Some(msg.clone());
             out.client_error = Some(msg.clone());
+            out.warnings.push(msg);
+        }
+    }
+
+    if out.launcher.is_none() {
+        if let Some(msg) = launcher_err {
+            out.launcher_error = Some(msg.clone());
             out.warnings.push(msg);
         }
     }

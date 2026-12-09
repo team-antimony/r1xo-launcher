@@ -1,0 +1,150 @@
+name: Build & Release Launcher
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-x86_64
+            rust_target: x86_64-pc-windows-msvc
+          - target: windows-x86
+            rust_target: i686-pc-windows-msvc
+    runs-on: windows-2022
+    env:
+      R1_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Run unit tests
+        if: matrix.target == 'windows-x86_64'
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.rust_target }}
+
+      - name: Package zip archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $env:GITHUB_REF -replace '^refs/tags/v', ''
+          } else {
+            (git rev-parse --short=7 HEAD).Trim()
+          }
+          $zip = "r1xo-launcher-$ver-${{ matrix.target }}.zip"
+          New-Item -ItemType Directory -Force dist/pkg, dist/out | Out-Null
+          Copy-Item "target/${{ matrix.rust_target }}/release/r1xo.exe", LICENSE, NOTICE.md dist/pkg/
+          Compress-Archive -Path dist/pkg/* -DestinationPath "dist/out/$zip"
+          $hash = (Get-FileHash "dist/out/$zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zip" | Set-Content "dist/out/$zip.sha256" -Encoding ASCII
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r1xo-launcher-${{ matrix.target }}
+          path: dist/out/*
+
+  build-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            runner: ubuntu-22.04
+          - target: linux-aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      R1_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install GTK3 and WebKit2GTK dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev \
+            zip
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package zip archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/v}"
+          else
+            VER=$(git rev-parse --short=7 HEAD)
+          fi
+          ZIP="r1xo-launcher-${VER}-${{ matrix.target }}.zip"
+          mkdir -p dist/pkg dist/out
+          cp target/release/r1xo dist/pkg/r1xo
+          chmod 0755 dist/pkg/r1xo
+          cp LICENSE NOTICE.md dist/pkg/
+          (cd dist/pkg && zip -9 -r "../out/${ZIP}" r1xo LICENSE NOTICE.md)
+          sha256sum "dist/out/${ZIP}" | sed 's|dist/out/||' | tee "dist/out/${ZIP}.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r1xo-launcher-${{ matrix.target }}
+          path: dist/out/*
+
+  release:
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Combine SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          cat *.sha256 | sort -k2 > SHA256SUMS.txt
+          rm -f *.sha256
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: |
+            dist/*.zip
+            dist/SHA256SUMS.txt

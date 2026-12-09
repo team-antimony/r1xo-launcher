@@ -1,1 +1,7 @@
 /target/
+/dist/
+**/*.rs.bk
+*.pdb
+*.log
+.DS_Store
+Thumbs.db

@@ -37,7 +37,7 @@ use crate::theme::{Density, HexColor, ThemePack, ThemeRegistry};
 const EMBEDDED_HTML: &str = include_str!("../../assets/ui/index.html");
 const EMBEDDED_CSS: &str = include_str!("../../assets/ui/style.css");
 const EMBEDDED_JS: &str = include_str!("../../assets/ui/app.js");
-const EMBEDDED_ICON_PNG: &[u8] = include_bytes!("../../../branding/r1xo/r1xo-icon.png");
+const EMBEDDED_ICON_PNG: &[u8] = include_bytes!("../../assets/icon/r1xo-icon.png");
 
 #[derive(Debug)]
 enum UserEvent {

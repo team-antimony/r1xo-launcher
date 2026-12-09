@@ -8,8 +8,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=R1_RELEASE");
     println!("cargo:rerun-if-env-changed=R1_CHANNEL");
     println!("cargo:rerun-if-env-changed=R1_LAUNCHER_VERSION");
-    if Path::new("../.git/HEAD").exists() {
-        println!("cargo:rerun-if-changed=../.git/HEAD");
+    if Path::new(".git/HEAD").exists() {
+        println!("cargo:rerun-if-changed=.git/HEAD");
     }
 
     let git_hash = env::var("R1_LAUNCHER_VERSION")
@@ -61,8 +61,7 @@ fn embed_windows_icon() {
         return;
     }
     let candidates = [
-        "../branding/r1xo/r1xo-icon.ico",
-        "../branding/r1xo/ico/r1xo_client.ico",
+        "assets/icon/r1xo-icon.ico",
     ];
     for icon in candidates {
         if Path::new(icon).is_file() {
