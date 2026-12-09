@@ -461,6 +461,17 @@ pub fn ensure_local_backend_with_log(
         return Ok(None);
     }
 
+    // Fail fast with an actionable message if another process holds one of the backend's TCP ports.
+    for port in [8443u16, 3075, 8000] {
+        if tcp_port_open(port) {
+            let holder = describe_port_holder(port)
+                .unwrap_or_else(|| "another process".to_string());
+            return Err(format!(
+                "Port {port} is already in use by {holder}. Close that application (or stop any stale r1xo backend) and try again."
+            ));
+        }
+    }
+
     let python = find_python(client_dir).ok_or_else(|| {
         "Python interpreter not found for local_auth/server.py".to_string()
     })?;
@@ -597,6 +608,60 @@ fn find_python(client_dir: &Path) -> Option<PathBuf> {
 fn tcp_port_open(port: u16) -> bool {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
+}
+
+/// Best-effort lookup of the process holding a local TCP listening port so
+/// port-conflict errors name the offending PID/executable instead of failing silently.
+fn describe_port_holder(port: u16) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("netstat");
+        cmd.args(["-ano", "-p", "TCP"]);
+        apply_no_window(&mut cmd);
+        let out = cmd.output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let needle = format!(":{port}");
+        for line in text.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 5
+                && cols[0].eq_ignore_ascii_case("TCP")
+                && cols[1].ends_with(&needle)
+                && cols[3].eq_ignore_ascii_case("LISTENING")
+            {
+                let pid = cols[4];
+                let mut tl = Command::new("tasklist");
+                tl.args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]);
+                apply_no_window(&mut tl);
+                if let Ok(tl_out) = tl.output() {
+                    let tl_text = String::from_utf8_lossy(&tl_out.stdout);
+                    if let Some(first) = tl_text.lines().next() {
+                        if let Some(name) = first.split(',').next() {
+                            let clean = name.trim().trim_matches('"');
+                            if !clean.is_empty() && !clean.starts_with("INFO:") {
+                                return Some(format!("{clean} (PID {pid})"));
+                            }
+                        }
+                    }
+                }
+                return Some(format!("PID {pid}"));
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let out = Command::new("lsof")
+            .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-t"])
+            .output()
+            .ok()?;
+        let pid = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        Some(format!("PID {pid}"))
+    }
 }
 
 /// Builds the video dvar CLI arguments (`+set r_mode`, `r_displayMode`, `r_displayRefresh`).

@@ -527,6 +527,80 @@ pub fn autodetect_in_dir(dir: &Path, registry: &BuildRegistry) -> DetectionResul
     DetectionResult::NotFound
 }
 
+/// Shallowly scans common install roots (up to depth 2) for a verified retail
+/// CoDOL 3.19 directory containing `codoMP_client_shipRetail.exe`.
+pub fn scan_common_game_dirs(registry: &BuildRegistry) -> Option<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        for r in [r"C:\Games", r"D:\Games", r"D:\", r"E:\Games", r"E:\", r"C:\"] {
+            let p = PathBuf::from(r);
+            if p.is_dir() {
+                roots.push(p);
+            }
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let base = PathBuf::from(profile);
+            for sub in ["Desktop", "Downloads", "Games"] {
+                let p = base.join(sub);
+                if p.is_dir() {
+                    roots.push(p);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let base = PathBuf::from(home);
+            for sub in ["Games", "Desktop", "Downloads"] {
+                let p = base.join(sub);
+                if p.is_dir() {
+                    roots.push(p);
+                }
+            }
+            if base.is_dir() {
+                roots.push(base);
+            }
+        }
+    }
+
+    let check_dir = |dir: &Path| -> bool {
+        if !dir.join("codoMP_client_shipRetail.exe").is_file() {
+            return false;
+        }
+        matches!(autodetect_in_dir(dir, registry), DetectionResult::Verified { .. })
+    };
+
+    for root in roots {
+        if check_dir(&root) {
+            return Some(root);
+        }
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let sub = entry.path();
+            if !sub.is_dir() {
+                continue;
+            }
+            if check_dir(&sub) {
+                return Some(sub);
+            }
+            // One level deeper (e.g. Desktop\CODOL 3.19\game)
+            if let Ok(inner) = fs::read_dir(&sub) {
+                for sub_entry in inner.flatten() {
+                    let deep = sub_entry.path();
+                    if deep.is_dir() && check_dir(&deep) {
+                        return Some(deep);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

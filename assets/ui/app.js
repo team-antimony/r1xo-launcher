@@ -106,6 +106,7 @@
   $("btn-verify-client").addEventListener("click", () => post({ type: "verify_release", component: "client" }));
   $("btn-install-server").addEventListener("click", () => post({ type: "install_release", component: "server" }));
   $("btn-verify-server").addEventListener("click", () => post({ type: "verify_release", component: "server" }));
+  $("btn-export-logs").addEventListener("click", () => post({ type: "export_support_logs" }));
 
   // ---- Appearance / Theme ----
   function emitTheme() {

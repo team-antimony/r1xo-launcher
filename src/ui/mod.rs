@@ -14,7 +14,9 @@ use wry::{WebContext, WebViewBuilder};
 
 use crate::cli::CliArgs;
 use crate::config::{list_profiles, profile_ini_path, LauncherPrefs, R1IniConfig};
-use crate::detect::{autodetect_in_dir, BuildRegistry, DetectionResult};
+use crate::detect::{
+    autodetect_in_dir, scan_common_game_dirs, BuildRegistry, DetectionResult,
+};
 use crate::launch::{
     is_client_or_server_running, launch_client_with_log, launch_server, ClientLaunchOptions,
     ServerLaunchOptions, VideoOptions,
@@ -72,6 +74,7 @@ enum InMsg {
     CheckUpdates,
     InstallRelease { component: ComponentKey },
     VerifyRelease { component: ComponentKey },
+    ExportSupportLogs,
     ApplyTheme {
         id: String,
         accent_hex: Option<String>,
@@ -602,6 +605,117 @@ impl LauncherState {
         });
     }
 
+    fn export_support_logs(&mut self, webview: &wry::WebView) {
+        let zip_path = self.paths.root.join("r1xo-support-logs.zip");
+        let result = (|| -> Result<usize, String> {
+            use std::io::Write;
+            let file = std::fs::File::create(&zip_path)
+                .map_err(|e| format!("cannot create {}: {e}", zip_path.display()))?;
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            let mut count = 0usize;
+
+            // 1. Launcher session log + environment summary
+            let mut header = format!(
+                "r1xo launcher {} ({})\nstaging_root: {}\ngame_dir: {}\n\n",
+                env!("R1_VERSION"),
+                env!("R1_BUILD_CHANNEL"),
+                self.paths.root.display(),
+                self.game_dir.display()
+            );
+            for line in &self.logs {
+                header.push_str(line);
+                header.push('\n');
+            }
+            zip.start_file("launcher.log", opts).map_err(|e| e.to_string())?;
+            zip.write_all(header.as_bytes()).map_err(|e| e.to_string())?;
+            count += 1;
+
+            // 2. Redacted r1xo.ini
+            if let Ok(raw_ini) = std::fs::read_to_string(&self.paths.ini_path) {
+                let mut redacted = String::new();
+                for line in raw_ini.lines() {
+                    let lower = line.to_ascii_lowercase();
+                    if lower.contains("password") || lower.contains("rcon") || lower.contains("secret") {
+                        if let Some((k, _)) = line.split_once('=') {
+                            redacted.push_str(k.trim_end());
+                            redacted.push_str("=<redacted>\n");
+                            continue;
+                        }
+                    }
+                    redacted.push_str(line);
+                    redacted.push('\n');
+                }
+                zip.start_file("r1xo.ini", opts).map_err(|e| e.to_string())?;
+                zip.write_all(redacted.as_bytes()).map_err(|e| e.to_string())?;
+                count += 1;
+            }
+
+            // 3. Backend log (if present)
+            for candidate in [
+                self.paths.logs_dir.join("backend.log"),
+                self.paths.client_dir.join("backend").join("backend.log"),
+            ] {
+                if let Ok(bytes) = std::fs::read(&candidate) {
+                    zip.start_file("backend.log", opts).map_err(|e| e.to_string())?;
+                    zip.write_all(&bytes).map_err(|e| e.to_string())?;
+                    count += 1;
+                    break;
+                }
+            }
+
+            // 4. Most recent server qconsole.log (if present under server/data/home/)
+            let home_dir = self.paths.server_dir.join("data").join("home");
+            if let Ok(entries) = std::fs::read_dir(&home_dir) {
+                let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+                for ent in entries.flatten() {
+                    let candidate = ent.path().join("main").join("qconsole.log");
+                    if let Ok(meta) = std::fs::metadata(&candidate) {
+                        if let Ok(mtime) = meta.modified() {
+                            if newest.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+                                newest = Some((mtime, candidate));
+                            }
+                        }
+                    }
+                }
+                if let Some((_, qlog)) = newest {
+                    if let Ok(bytes) = std::fs::read(&qlog) {
+                        zip.start_file("qconsole.log", opts).map_err(|e| e.to_string())?;
+                        zip.write_all(&bytes).map_err(|e| e.to_string())?;
+                        count += 1;
+                    }
+                }
+            }
+
+            zip.finish().map_err(|e| e.to_string())?;
+            Ok(count)
+        })();
+
+        match result {
+            Ok(n) => {
+                self.status_line = format!("Exported {n} support log file(s) to {}", zip_path.display());
+                self.push_log(webview, self.status_line.clone());
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = std::process::Command::new("explorer")
+                        .arg(format!("/select,{}", zip_path.display()))
+                        .spawn();
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = std::process::Command::new("xdg-open")
+                        .arg(&self.paths.root)
+                        .spawn();
+                }
+            }
+            Err(err) => {
+                self.status_line = format!("Support log export failed: {err}");
+                self.push_log(webview, self.status_line.clone());
+            }
+        }
+    }
+
     fn spawn_launch_client(&mut self, webview: &wry::WebView) {
         let exe_path = match &self.detection {
             DetectionResult::Verified { selected, .. } => selected.clone(),
@@ -974,6 +1088,10 @@ impl LauncherState {
             InMsg::VerifyRelease { component } => {
                 self.spawn_verify(component.into());
             }
+            InMsg::ExportSupportLogs => {
+                self.export_support_logs(webview);
+                self.emit_state(webview);
+            }
             InMsg::ApplyTheme {
                 id,
                 accent_hex,
@@ -1202,6 +1320,9 @@ fn resolve_game_dir(
         if matches!(autodetect_in_dir(&cwd, registry), DetectionResult::Verified { .. }) {
             return cwd;
         }
+    }
+    if let Some(found) = scan_common_game_dirs(registry) {
+        return found;
     }
     paths.client_dir.clone()
 }
