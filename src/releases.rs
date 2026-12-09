@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const DEFAULT_RELEASES_BASE_URL: &str = "https://releases.imaginary.network";
+pub const GITHUB_CLIENT_REPO: &str = "team-antimony/r1xo-client";
+pub const GITHUB_SERVER_REPO: &str = "team-antimony/r1xo-server";
+const GITHUB_API_BASE: &str = "https://api.github.com/repos";
 const USER_AGENT: &str = concat!("r1xo-launcher/", env!("R1_VERSION"));
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
@@ -665,11 +668,176 @@ fn parse_manifest_for_target(
     })
 }
 
-/// Discovers launcher, client, and server releases from the Cloudflare R2
-/// channel manifest (`--manifest-url` / `R1XO_MANIFEST_URL` or
-/// `https://releases.imaginary.network/channels/{channel}.json`).
-/// Offline-safe: never panics if unreachable.
-pub fn discover_releases(manifest_url: Option<&str>, channel: ReleaseChannel) -> DiscoveryResult {
+#[derive(Debug, Deserialize)]
+struct GitHubAsset {
+    name: String,
+    browser_download_url: String,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    assets: Vec<GitHubAsset>,
+}
+
+fn github_asset_sha256(asset: &GitHubAsset, sums: &[(String, String)]) -> Option<String> {
+    if let Some(raw) = asset.digest.as_deref() {
+        let hex = raw
+            .trim()
+            .strip_prefix("sha256:")
+            .unwrap_or(raw.trim());
+        if is_valid_sha256_hex(hex) {
+            return Some(hex.to_ascii_lowercase());
+        }
+    }
+    sums.iter()
+        .find(|(_, name)| name.eq_ignore_ascii_case(&asset.name))
+        .map(|(h, _)| h.clone())
+}
+
+fn build_github_release_info(
+    component: Component,
+    rel: &GitHubRelease,
+    asset: &GitHubAsset,
+    sums: &[(String, String)],
+    channel: ReleaseChannel,
+) -> ReleaseInfo {
+    let sha256 = github_asset_sha256(asset, sums);
+    let verification = if is_https_url(&asset.browser_download_url) && sha256.is_some() {
+        VerificationLevel::Sha256Https
+    } else {
+        VerificationLevel::Unverified
+    };
+    let tag = rel.tag_name.trim().to_string();
+    let version = tag.strip_prefix('v').unwrap_or(&tag).to_string();
+    let notes = rel
+        .body
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    ReleaseInfo {
+        component,
+        version,
+        tag,
+        channel,
+        prerelease: rel.prerelease,
+        published_at: rel.published_at.clone(),
+        notes,
+        asset: ReleaseAsset {
+            name: asset.name.clone(),
+            url: asset.browser_download_url.clone(),
+            size: asset.size,
+            sha256,
+            sig_url: None,
+        },
+        verification,
+        source: "github-releases".to_string(),
+    }
+}
+
+fn parse_github_release_for_components(
+    rel: &GitHubRelease,
+    sums: &[(String, String)],
+    channel: ReleaseChannel,
+    target: &str,
+) -> (Option<ReleaseInfo>, Option<ReleaseInfo>, Option<ReleaseInfo>) {
+    let target_suffix = format!("-{target}.zip").to_ascii_lowercase();
+    let launcher = rel
+        .assets
+        .iter()
+        .find(|a| {
+            let low = a.name.to_ascii_lowercase();
+            low.starts_with("r1xo-launcher-") && low.ends_with(&target_suffix)
+        })
+        .map(|a| build_github_release_info(Component::Launcher, rel, a, sums, channel));
+
+    let client = rel
+        .assets
+        .iter()
+        .find(|a| {
+            let low = a.name.to_ascii_lowercase();
+            low.starts_with("r1xo-client-") && low.ends_with(".zip")
+        })
+        .map(|a| build_github_release_info(Component::Client, rel, a, sums, channel));
+
+    let server = rel
+        .assets
+        .iter()
+        .find(|a| {
+            let low = a.name.to_ascii_lowercase();
+            low.starts_with("r1xo-server-") && low.ends_with(".zip")
+        })
+        .map(|a| build_github_release_info(Component::Server, rel, a, sums, channel));
+
+    (launcher, client, server)
+}
+
+fn fetch_github_release(repo: &str, channel: ReleaseChannel) -> Result<(GitHubRelease, Vec<(String, String)>)> {
+    let url = match channel {
+        ReleaseChannel::Release => format!("{GITHUB_API_BASE}/{repo}/releases/latest"),
+        ReleaseChannel::Beta => format!("{GITHUB_API_BASE}/{repo}/releases?per_page=10"),
+    };
+    let resp = http_agent(HTTP_TIMEOUT)
+        .get(&url)
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| ReleaseError::Http(format_ureq_error(&url, e)))?;
+    let body = resp
+        .into_string()
+        .map_err(|e| ReleaseError::Http(format!("{url}: {e}")))?;
+
+    let rel: GitHubRelease = match channel {
+        ReleaseChannel::Release => {
+            serde_json::from_str(&body).map_err(|e| ReleaseError::Json(e.to_string()))?
+        }
+        ReleaseChannel::Beta => {
+            let list: Vec<GitHubRelease> =
+                serde_json::from_str(&body).map_err(|e| ReleaseError::Json(e.to_string()))?;
+            list.into_iter()
+                .find(|r| !r.draft)
+                .ok_or_else(|| ReleaseError::NotFound(format!("No non-draft release in {repo}")))?
+        }
+    };
+
+    // Fetch SHA256SUMS.txt only if any zip asset lacks an inline GitHub digest.
+    let needs_sums = rel.assets.iter().any(|a| {
+        a.name.to_ascii_lowercase().ends_with(".zip")
+            && a.digest
+                .as_deref()
+                .and_then(|d| d.trim().strip_prefix("sha256:"))
+                .map_or(true, |h| !is_valid_sha256_hex(h))
+    });
+    let mut sums = Vec::new();
+    if needs_sums {
+        if let Some(sums_asset) = rel
+            .assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        {
+            if let Ok(text) = http_get_string(&sums_asset.browser_download_url, HTTP_TIMEOUT) {
+                sums = parse_sha256sums(&text);
+            }
+        }
+    }
+
+    Ok((rel, sums))
+}
+
+fn discover_from_r2_manifest(manifest_url: Option<&str>, channel: ReleaseChannel) -> DiscoveryResult {
     let mut out = DiscoveryResult::default();
     let url = resolve_manifest_url(manifest_url, channel);
 
@@ -710,6 +878,84 @@ pub fn discover_releases(manifest_url: Option<&str>, channel: ReleaseChannel) ->
             out.client_error = Some(msg.clone());
             out.server_error = Some(msg.clone());
             out.warnings.push(msg);
+        }
+    }
+
+    out
+}
+
+/// Discovers launcher, client, and server releases from the latest tagged GitHub
+/// Releases (`team-antimony/r1xo-client` and `team-antimony/r1xo-server`), falling
+/// back to the Cloudflare R2 channel manifest if GitHub is unreachable or rate-limited.
+/// An explicit `--manifest-url` / `R1XO_MANIFEST_URL` override uses that manifest directly.
+/// Offline-safe: never panics if unreachable.
+pub fn discover_releases(manifest_url: Option<&str>, channel: ReleaseChannel) -> DiscoveryResult {
+    if manifest_url.map(str::trim).is_some_and(|s| !s.is_empty()) {
+        return discover_from_r2_manifest(manifest_url, channel);
+    }
+
+    let mut out = DiscoveryResult::default();
+    let target = current_platform_target();
+    let mut gh_ok = false;
+
+    match fetch_github_release(GITHUB_CLIENT_REPO, channel) {
+        Ok((rel, sums)) => {
+            gh_ok = true;
+            let (launcher, client, _) =
+                parse_github_release_for_components(&rel, &sums, channel, target);
+            out.launcher = launcher;
+            out.client = client;
+            if out.launcher.is_none() {
+                let msg = format!(
+                    "No launcher build in {} {} for target '{target}'",
+                    GITHUB_CLIENT_REPO, rel.tag_name
+                );
+                out.launcher_error = Some(msg.clone());
+                out.warnings.push(msg);
+            }
+            if out.client.is_none() {
+                let msg = format!(
+                    "No client archive in {} {}",
+                    GITHUB_CLIENT_REPO, rel.tag_name
+                );
+                out.client_error = Some(msg.clone());
+                out.warnings.push(msg);
+            }
+        }
+        Err(err) => {
+            let msg = format!("GitHub client release check failed ({err})");
+            out.launcher_error = Some(msg.clone());
+            out.client_error = Some(msg.clone());
+            out.warnings.push(msg);
+        }
+    }
+
+    match fetch_github_release(GITHUB_SERVER_REPO, channel) {
+        Ok((rel, sums)) => {
+            gh_ok = true;
+            let (_, _, server) =
+                parse_github_release_for_components(&rel, &sums, channel, target);
+            out.server = server;
+            if out.server.is_none() {
+                let msg = format!(
+                    "No server archive in {} {}",
+                    GITHUB_SERVER_REPO, rel.tag_name
+                );
+                out.server_error = Some(msg.clone());
+                out.warnings.push(msg);
+            }
+        }
+        Err(err) => {
+            let msg = format!("GitHub server release check failed ({err})");
+            out.server_error = Some(msg.clone());
+            out.warnings.push(msg);
+        }
+    }
+
+    if !gh_ok {
+        let fallback = discover_from_r2_manifest(None, channel);
+        if fallback.launcher.is_some() || fallback.client.is_some() || fallback.server.is_some() {
+            return fallback;
         }
     }
 
@@ -1805,5 +2051,55 @@ short_bad_hash  ignored.zip
         assert_eq!(files, vec!["codoMP_319.exe", "server/config/server.cfg"]);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_parse_github_release_for_components() {
+        let client_json = r#"{
+            "tag_name": "v0.6.1",
+            "draft": false,
+            "prerelease": false,
+            "published_at": "2026-12-09T09:35:26Z",
+            "body": "Release 0.6.1",
+            "assets": [
+                {
+                    "name": "r1xo-client-0.6.1.zip",
+                    "browser_download_url": "https://github.com/team-antimony/r1xo-client/releases/download/v0.6.1/r1xo-client-0.6.1.zip",
+                    "size": 26705145,
+                    "digest": "sha256:0be616b9f3975caf26c13ddfab377319acd3efcbe95f69ca3e0ae73d74451839"
+                },
+                {
+                    "name": "r1xo-launcher-0.6.1-windows-x86_64.zip",
+                    "browser_download_url": "https://github.com/team-antimony/r1xo-client/releases/download/v0.6.1/r1xo-launcher-0.6.1-windows-x86_64.zip",
+                    "size": 2135737
+                }
+            ]
+        }"#;
+        let rel: GitHubRelease = serde_json::from_str(client_json).unwrap();
+        let sums = parse_sha256sums(
+            "a4f8d27533ac141b885f833d0e8bc27546c766839ca73cd4a6b7e538cb9f47eb  r1xo-launcher-0.6.1-windows-x86_64.zip\n",
+        );
+        let (launcher, client, server) = parse_github_release_for_components(
+            &rel,
+            &sums,
+            ReleaseChannel::Release,
+            "windows-x86_64",
+        );
+        let launcher = launcher.expect("launcher asset");
+        let client = client.expect("client asset");
+        assert!(server.is_none());
+        assert_eq!(launcher.version, "0.6.1");
+        assert_eq!(launcher.source, "github-releases");
+        assert_eq!(launcher.verification, VerificationLevel::Sha256Https);
+        assert_eq!(
+            launcher.asset.sha256.as_deref(),
+            Some("a4f8d27533ac141b885f833d0e8bc27546c766839ca73cd4a6b7e538cb9f47eb")
+        );
+        assert_eq!(client.version, "0.6.1");
+        assert_eq!(client.verification, VerificationLevel::Sha256Https);
+        assert_eq!(
+            client.asset.sha256.as_deref(),
+            Some("0be616b9f3975caf26c13ddfab377319acd3efcbe95f69ca3e0ae73d74451839")
+        );
     }
 }
