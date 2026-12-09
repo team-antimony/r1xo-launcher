@@ -982,9 +982,42 @@ pub fn discover_releases(manifest_url: Option<&str>, channel: ReleaseChannel) ->
         if fallback.launcher.is_some() || fallback.client.is_some() || fallback.server.is_some() {
             return fallback;
         }
+    } else if out.launcher.is_none() || out.client.is_none() || out.server.is_none() {
+        let fallback = discover_from_r2_manifest(None, channel);
+        merge_r2_fallback(&mut out, fallback);
     }
 
     out
+}
+
+fn merge_r2_fallback(out: &mut DiscoveryResult, fallback: DiscoveryResult) {
+    if out.launcher.is_none() && fallback.launcher.is_some() {
+        out.launcher = fallback.launcher;
+        if let Some(err) = out.launcher_error.take() {
+            out.warnings.retain(|w| w != &err);
+        }
+    }
+    if out.client.is_none() && fallback.client.is_some() {
+        out.client = fallback.client;
+        if let Some(err) = out.client_error.take() {
+            out.warnings.retain(|w| w != &err);
+        }
+    }
+    if out.server.is_none() && fallback.server.is_some() {
+        out.server = fallback.server;
+        if let Some(err) = out.server_error.take() {
+            out.warnings.retain(|w| w != &err);
+        }
+    }
+    if out.compat.is_none() {
+        out.compat = fallback.compat;
+    }
+    if out.default_master.is_none() {
+        out.default_master = fallback.default_master;
+    }
+    if out.supported_builds.is_empty() {
+        out.supported_builds = fallback.supported_builds;
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -2125,6 +2158,61 @@ short_bad_hash  ignored.zip
         assert_eq!(
             client.asset.sha256.as_deref(),
             Some("0be616b9f3975caf26c13ddfab377319acd3efcbe95f69ca3e0ae73d74451839")
+        );
+    }
+
+    #[test]
+    fn test_merge_r2_fallback_fills_missing_component_and_clears_error() {
+        let mk = |component, version: &str, source: &str| ReleaseInfo {
+            component,
+            version: version.to_string(),
+            tag: format!("v{version}"),
+            channel: ReleaseChannel::Release,
+            prerelease: false,
+            published_at: None,
+            notes: None,
+            source: source.to_string(),
+            verification: VerificationLevel::Sha256Https,
+            asset: ReleaseAsset {
+                name: format!("r1xo-{}.zip", component.as_str()),
+                url: "https://releases.imaginary.network/test.zip".to_string(),
+                size: Some(123),
+                sha256: Some("0".repeat(64)),
+                sig_url: None,
+            },
+        };
+
+        let launcher_err = "GitHub launcher release check failed (HTTP 404)".to_string();
+        let mut out = DiscoveryResult {
+            launcher: None,
+            launcher_error: Some(launcher_err.clone()),
+            client: Some(mk(Component::Client, "0.6.1", "github-releases")),
+            server: Some(mk(Component::Server, "0.6.1", "github-releases")),
+            warnings: vec![launcher_err],
+            ..DiscoveryResult::default()
+        };
+        let fallback = DiscoveryResult {
+            launcher: Some(mk(Component::Launcher, "89aaa92", "r2-manifest")),
+            client: Some(mk(Component::Client, "0.5.1", "r2-manifest")),
+            server: Some(mk(Component::Server, "0.5.1", "r2-manifest")),
+            compat: Some(1),
+            default_master: Some("master.imaginary.network:20810".to_string()),
+            ..DiscoveryResult::default()
+        };
+
+        merge_r2_fallback(&mut out, fallback);
+
+        assert_eq!(out.launcher.as_ref().unwrap().version, "89aaa92");
+        assert_eq!(out.launcher.as_ref().unwrap().source, "r2-manifest");
+        assert!(out.launcher_error.is_none());
+        assert!(out.warnings.is_empty());
+        // Existing GitHub client/server releases must not be overwritten by R2 fallback
+        assert_eq!(out.client.as_ref().unwrap().version, "0.6.1");
+        assert_eq!(out.server.as_ref().unwrap().version, "0.6.1");
+        assert_eq!(out.compat, Some(1));
+        assert_eq!(
+            out.default_master.as_deref(),
+            Some("master.imaginary.network:20810")
         );
     }
 }
