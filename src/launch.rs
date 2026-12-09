@@ -156,6 +156,8 @@ fn ensure_cacert_319(
     logs: &mut Vec<String>,
 ) -> Result<(), String> {
     let ca_candidates = [
+        client_dir.join("backend").join("pki").join("ca.pem"),
+        client_dir.join("backend").join("state").join("ca.pem"),
         client_dir.join("backend").join("local_auth").join("ca.pem"),
         client_dir.join("backend").join("ca.pem"),
     ];
@@ -483,8 +485,19 @@ pub fn ensure_local_backend_with_log(
             "8000",
             "--game-server",
             game_server,
-        ])
-        .stdin(Stdio::null())
+        ]);
+    // Wire on-demand custom-game launcher when a staged server/ sits beside or inside client_dir.
+    let mut server_launcher_candidates = Vec::new();
+    if let Some(parent) = client_dir.parent() {
+        server_launcher_candidates.push(parent.join("server").join("start-server.ps1"));
+        server_launcher_candidates.push(parent.join("server").join("START-PRIVATE.cmd"));
+    }
+    server_launcher_candidates.push(client_dir.join("server").join("start-server.ps1"));
+    server_launcher_candidates.push(client_dir.join("server").join("START-PRIVATE.cmd"));
+    if let Some(launcher_path) = server_launcher_candidates.into_iter().find(|p| p.is_file()) {
+        cmd.arg("--custom-game-launcher").arg(launcher_path);
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     apply_steam_and_cef_env(&mut cmd, steam, None);
@@ -659,6 +672,9 @@ pub fn launch_client_with_log(
         backend_log_path,
         &mut logs,
     )?;
+    // Re-run cacert update after backend startup so a freshly generated backend/pki/ca.pem
+    // is appended to <game_dir>/cacert.pem on first launch too.
+    ensure_cacert_319(&opts.game_dir, &opts.client_dir, &mut logs)?;
 
     let mut game_args = vec!["-q".to_string()];
     game_args.extend(build_video_args(&opts.video));
