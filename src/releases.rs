@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const DEFAULT_RELEASES_BASE_URL: &str = "https://releases.imaginary.network";
-const USER_AGENT: &str = concat!("r1xo-launcher/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = concat!("r1xo-launcher/", env!("R1_VERSION"));
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -1321,10 +1321,10 @@ pub fn verify_installed(staging_root: &Path, component: Component) -> Verificati
         return VerificationReport {
             component,
             ok: true,
-            installed_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            installed_version: Some(env!("R1_VERSION").to_string()),
             expected_sha256: None,
             missing_files: Vec::new(),
-            message: format!("launcher {} running", env!("CARGO_PKG_VERSION")),
+            message: format!("launcher {} running", env!("R1_VERSION")),
         };
     }
 
