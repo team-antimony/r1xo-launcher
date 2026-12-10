@@ -965,6 +965,14 @@ input[type="checkbox"]:focus-visible {
   animation: pulse-busy 1.2s ease-in-out infinite;
 }
 
+.status-dot.error {
+  background: var(--bad);
+}
+
+.status-dot.warn {
+  background: var(--warn);
+}
+
 @keyframes pulse-busy {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.35; }

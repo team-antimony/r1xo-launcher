@@ -243,6 +243,20 @@
     }
   });
 
+  function classifyStatusLevel(text) {
+    const lower = String(text || "").toLowerCase();
+    if (/\b(failed|error|cannot|refusing|fatal|traceback|access is denied|mismatch|invalid)\b/.test(lower)) {
+      return "error";
+    }
+    if (/\b(warn|warning|not found|timed out|skipped|unavailable|offline)\b/.test(lower) || /\bno\b.+\bavailable\b/.test(lower)) {
+      return "warn";
+    }
+    if (/\b(verified|exported|started|switched|found|installed|ready|stopped)\b/.test(lower)) {
+      return "ok";
+    }
+    return "info";
+  }
+
   function appendLogLine(line) {
     const box = $("log-output");
     const row = document.createElement("div");
@@ -268,11 +282,7 @@
       // Launcher / [backend] / [server] lines
       const pm = /^(\[(?:backend|server|r1xo)\])\s*(.*)$/i.exec(s);
       const body = pm ? pm[2] : s;
-      const lower = body.toLowerCase();
-      let kind = "info";
-      if (/\b(failed|error|cannot|refusing|fatal|traceback)\b/.test(lower)) kind = "error";
-      else if (/\b(warn|warning|not found|timed out|skipped)\b/.test(lower)) kind = "warn";
-      else if (/\b(verified|exported|started|switched|found|installed|ready|stopped)\b/.test(lower)) kind = "ok";
+      const kind = classifyStatusLevel(body);
 
       if (pm) row.appendChild(span("log-tag", pm[1] + " "));
       row.appendChild(span(`log-msg log-msg-${kind}`, body));
@@ -413,8 +423,14 @@
   function applyState(s) {
     lastBusy = Boolean(s.busy);
     $("hdr-version").textContent = `${s.version} (${s.channel})`;
-    $("status-text").textContent = s.status_line || "Ready";
-    $("status-dot").classList.toggle("busy", Boolean(s.busy || s.checking_updates));
+    const statusLine = s.status_line || "Ready";
+    const isBusy = Boolean(s.busy || s.checking_updates);
+    const statusKind = isBusy ? "busy" : classifyStatusLevel(statusLine);
+    $("status-text").textContent = statusLine;
+    const dot = $("status-dot");
+    dot.classList.toggle("busy", isBusy);
+    dot.classList.toggle("error", !isBusy && statusKind === "error");
+    dot.classList.toggle("warn", !isBusy && statusKind === "warn");
 
     if (s.active_theme_css) {
       $("theme-vars").textContent = s.active_theme_css;
