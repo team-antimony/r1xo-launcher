@@ -27,10 +27,10 @@ use crate::launch::{
 };
 use crate::paths::{sanitize_user_path, StagingPaths};
 use crate::releases::{
-    discover_releases, download_launcher_update, download_verify_and_stage, evaluate_auto_update,
-    fetch_master_metadata, load_cached_master_metadata, load_installed_state, verify_installed,
-    Component, DiscoveryResult, DownloadProgress, InstalledComponent, InstalledState,
-    MasterMetadata, ReleaseChannel, ReleaseInfo, VerificationReport,
+    apply_launcher_self_update, discover_releases, download_verify_and_stage, evaluate_auto_update,
+    fetch_master_metadata, load_cached_master_metadata, load_installed_state, relaunch_current_exe,
+    verify_installed, Component, DiscoveryResult, DownloadProgress, InstalledComponent,
+    InstalledState, MasterMetadata, ReleaseChannel, ReleaseInfo, VerificationReport,
 };
 use crate::theme::{Density, HexColor, ThemePack, ThemeRegistry};
 
@@ -55,6 +55,7 @@ enum BgEvent {
     StageDone {
         component: Component,
         result: Result<String, String>,
+        relaunch_exe: Option<PathBuf>,
     },
     VerifyDone(VerificationReport),
     LaunchDone {
@@ -1487,7 +1488,11 @@ impl LauncherState {
                 );
                 false
             }
-            BgEvent::StageDone { component, result } => {
+            BgEvent::StageDone {
+                component,
+                result,
+                relaunch_exe,
+            } => {
                 self.busy = false;
                 self.installed = load_installed_state(&self.paths.root);
                 match result {
@@ -1495,6 +1500,18 @@ impl LauncherState {
                     Err(err) => self.push_log(webview, format!("{component} update failed: {err}")),
                 }
                 self.emit_state(webview);
+                if let Some(exe) = relaunch_exe {
+                    match relaunch_current_exe(&exe) {
+                        Ok(()) => return true,
+                        Err(err) => {
+                            self.push_log(
+                                webview,
+                                format!("launcher: updated, please restart manually ({err})"),
+                            );
+                            self.emit_state(webview);
+                        }
+                    }
+                }
                 false
             }
             BgEvent::VerifyDone(rep) => {
@@ -1539,7 +1556,10 @@ impl LauncherState {
 
 fn launcher_rel(latest: Option<&ReleaseInfo>, error: Option<&str>) -> ComponentRelPayload {
     let installed_ver = env!("R1_VERSION");
-    let update_available = latest.is_some_and(|l| l.version != installed_ver);
+    let installed_git = env!("R1_GIT");
+    let update_available = latest.is_some_and(|l| {
+        l.version != installed_ver && l.tag != installed_ver && l.version != installed_git
+    });
     ComponentRelPayload {
         installed_version: Some(installed_ver.to_owned()),
         latest_version: latest.map(|l| l.version.clone()),
@@ -1576,15 +1596,18 @@ fn component_rel(
 }
 
 fn run_stage_job(proxy: &EventLoopProxy<UserEvent>, staging_root: &Path, rel: &ReleaseInfo) {
+    let mut relaunch_exe: Option<PathBuf> = None;
     let msg = if rel.component == Component::Launcher {
-        match download_launcher_update(staging_root, rel, |prog| {
+        match apply_launcher_self_update(staging_root, rel, |prog| {
             let _ = proxy.send_event(UserEvent::Bg(BgEvent::Progress(prog)));
         }) {
-            Ok(zip_path) => Ok(format!(
-                "downloaded verified launcher {} to {} (extract and replace r1xo.exe when ready)",
-                rel.version,
-                zip_path.display()
-            )),
+            Ok(outcome) => {
+                relaunch_exe = Some(outcome.exe_path);
+                Ok(format!(
+                    "updated launcher to {} ({}); restarting...",
+                    outcome.version, outcome.tag
+                ))
+            }
             Err(err) => Err(err.to_string()),
         }
     } else {
@@ -1605,6 +1628,7 @@ fn run_stage_job(proxy: &EventLoopProxy<UserEvent>, staging_root: &Path, rel: &R
     let _ = proxy.send_event(UserEvent::Bg(BgEvent::StageDone {
         component: rel.component,
         result: msg,
+        relaunch_exe,
     }));
 }
 

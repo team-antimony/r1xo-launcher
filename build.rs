@@ -12,33 +12,40 @@ fn main() {
         println!("cargo:rerun-if-changed=.git/HEAD");
     }
 
-    let git_hash = env::var("R1_LAUNCHER_VERSION")
+    let git_hash = Command::new("git")
+        .args(["rev-parse", "--short=7", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let exact_tag = Command::new("git")
+        .args(["describe", "--tags", "--exact-match"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().trim_start_matches('v').to_string())
+        .filter(|s| !s.is_empty());
+
+    let is_release = env::var("R1_RELEASE").ok().as_deref() == Some("1");
+    let version = env::var("R1_LAUNCHER_VERSION")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            // Prefer the 7-char commit shorthand of the latest tagged release commit.
-            let tag = Command::new("git")
-                .args(["describe", "--tags", "--abbrev=0"])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let target = tag.as_deref().unwrap_or("HEAD");
-            Command::new("git")
-                .args(["rev-parse", "--short=7", target])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "unknown".to_string());
+        .or(exact_tag)
+        .unwrap_or_else(|| {
+            if is_release {
+                env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| git_hash.clone())
+            } else {
+                git_hash.clone()
+            }
+        });
 
-    let channel = if env::var("R1_RELEASE").ok().as_deref() == Some("1") {
+    let channel = if is_release {
         "release".to_string()
     } else {
         env::var("R1_CHANNEL")
@@ -49,7 +56,7 @@ fn main() {
 
     println!("cargo:rustc-env=R1_GIT={git_hash}");
     println!("cargo:rustc-env=R1_BUILD_CHANNEL={channel}");
-    println!("cargo:rustc-env=R1_VERSION={git_hash}");
+    println!("cargo:rustc-env=R1_VERSION={version}");
 
     #[cfg(target_os = "windows")]
     embed_windows_icon();

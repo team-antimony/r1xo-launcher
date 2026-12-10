@@ -62,7 +62,7 @@ cargo build --release                                  # target/release/r1xo
 | `--master` / `R1XO_MASTER` | Override master server `host:port` |
 | `--manifest-url` / `R1XO_MANIFEST_URL` | Override release manifest URL |
 | `--channel` / `R1XO_CHANNEL` | Release channel (`release` or `beta`) |
-| `--check-updates` / `--update-client` / `--update-server` | Check or stage releases headlessly |
+| `--check-updates` / `--update-launcher` / `--update-client` / `--update-server` | Check or apply launcher, client, or server updates headlessly |
 | `--launch-server` | Launch the staged dedicated server |
 | `--gui` / `--cli` | Force WebView GUI or headless CLI mode |
 | `--profile <name>` / `--list-profiles` | Switch or list profiles |

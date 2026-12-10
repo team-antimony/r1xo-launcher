@@ -17,7 +17,8 @@ use r1xo_launcher::launch::{
 };
 use r1xo_launcher::paths::{sanitize_user_path, StagingPaths};
 use r1xo_launcher::releases::{
-    discover_releases, download_verify_and_stage, fetch_master_metadata, load_installed_state, Component,
+    apply_launcher_self_update, cleanup_stale_self_update_backup, discover_releases,
+    download_verify_and_stage, fetch_master_metadata, load_installed_state, Component,
     ReleaseChannel,
 };
 use r1xo_launcher::ui;
@@ -40,6 +41,7 @@ fn attach_parent_console_if_cli() {
 fn main() -> ExitCode {
     #[cfg(target_os = "windows")]
     attach_parent_console_if_cli();
+    cleanup_stale_self_update_backup();
 
     let cli = CliArgs::parse();
 
@@ -72,6 +74,9 @@ fn main() -> ExitCode {
 
     if cli.check_updates {
         return run_check_updates(&cli, &paths);
+    }
+    if cli.update_launcher {
+        return run_update_component(&cli, &paths, Component::Launcher);
     }
     if cli.update_client {
         return run_update_component(&cli, &paths, Component::Client);
@@ -208,6 +213,29 @@ fn run_update_component(cli: &CliArgs, paths: &StagingPaths, comp: Component) ->
         eprintln!("r1xo: no {comp} release found");
         return ExitCode::from(1);
     };
+    if comp == Component::Launcher {
+        return match apply_launcher_self_update(&paths.root, &rel, |prog| {
+            eprintln!(
+                "{comp}: {:?} {} ({} bytes)",
+                prog.stage, prog.filename, prog.downloaded_bytes
+            );
+        }) {
+            Ok(outcome) => {
+                println!(
+                    "Updated launcher to {} ({}) at {}",
+                    outcome.version,
+                    outcome.tag,
+                    outcome.exe_path.display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("r1xo: launcher self-update failed: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
     let running = is_client_or_server_running();
     match download_verify_and_stage(&paths.root, &rel, running, |prog| {
         eprintln!(

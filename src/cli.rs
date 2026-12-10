@@ -50,6 +50,10 @@ pub struct CliArgs {
     #[arg(long)]
     pub check_updates: bool,
 
+    /// Download, verify, and apply the latest launcher release in-place, then exit.
+    #[arg(long)]
+    pub update_launcher: bool,
+
     /// Download and stage the latest client release, then exit.
     #[arg(long)]
     pub update_client: bool,

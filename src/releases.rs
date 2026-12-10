@@ -1513,6 +1513,240 @@ where
     Ok(final_path)
 }
 
+/// Result of a verified in-place launcher self-update.
+#[derive(Debug, Clone)]
+pub struct SelfUpdateOutcome {
+    pub version: String,
+    pub tag: String,
+    pub exe_path: PathBuf,
+    pub backup_path: Option<PathBuf>,
+}
+
+/// Returns the expected launcher executable filename for the current OS.
+pub const fn launcher_exe_filename() -> &'static str {
+    #[cfg(windows)]
+    {
+        "r1xo.exe"
+    }
+    #[cfg(not(windows))]
+    {
+        "r1xo"
+    }
+}
+
+/// Removes a leftover `<current_exe>.old` backup created during a prior Windows
+/// in-place self-update. Safe to call unconditionally at startup.
+pub fn cleanup_stale_self_update_backup() {
+    if let Ok(exe) = std::env::current_exe() {
+        let old = self_update_backup_path(&exe);
+        if old.is_file() {
+            let _ = fs::remove_file(&old);
+        }
+    }
+}
+
+fn self_update_backup_path(exe_path: &Path) -> PathBuf {
+    let mut name = exe_path
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_else(|| launcher_exe_filename().into());
+    name.push(".old");
+    exe_path.with_file_name(name)
+}
+
+fn self_update_staged_path(exe_path: &Path) -> PathBuf {
+    let mut name = exe_path
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_else(|| launcher_exe_filename().into());
+    name.push(".new");
+    exe_path.with_file_name(name)
+}
+
+fn validate_launcher_binary_header(path: &Path) -> Result<()> {
+    let mut file = File::open(path)?;
+    let mut magic = [0u8; 4];
+    let n = file.read(&mut magic)?;
+    if n < 2 {
+        return Err(ReleaseError::Zip(format!(
+            "extracted launcher binary is empty or truncated: {}",
+            path.display()
+        )));
+    }
+    #[cfg(windows)]
+    let valid = magic[0] == b'M' && magic[1] == b'Z';
+    #[cfg(not(windows))]
+    let valid = n == 4
+        && (magic == [0x7f, b'E', b'L', b'F']
+            || magic == [0xcf, 0xfa, 0xed, 0xfe]
+            || magic == [0xfe, 0xed, 0xfa, 0xcf]
+            || magic == [0xca, 0xfe, 0xba, 0xbe]);
+    if !valid {
+        return Err(ReleaseError::Zip(format!(
+            "extracted launcher binary has invalid executable header: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn find_launcher_binary_in_dir(dir: &Path) -> Option<PathBuf> {
+    let expected = launcher_exe_filename();
+    let direct = dir.join(expected);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let nested = p.join(expected);
+            if nested.is_file() {
+                return Some(nested);
+            }
+        }
+    }
+    None
+}
+
+/// Atomically replaces `target_exe` with `new_bin` on the same filesystem.
+///
+/// On Windows, a running executable cannot be overwritten or deleted, but it
+/// *can* be renamed; we rename `target_exe` to `<target_exe>.old`, move the new
+/// binary into place, and roll back if the second rename fails.
+pub fn swap_executable_in_place(new_bin: &Path, target_exe: &Path) -> Result<Option<PathBuf>> {
+    validate_launcher_binary_header(new_bin)?;
+
+    let staged_new = self_update_staged_path(target_exe);
+    if staged_new.exists() {
+        let _ = fs::remove_file(&staged_new);
+    }
+    fs::copy(new_bin, &staged_new)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(&staged_new, perms)?;
+    }
+
+    #[cfg(windows)]
+    {
+        let backup = self_update_backup_path(target_exe);
+        if backup.exists() {
+            let _ = fs::remove_file(&backup);
+        }
+        if target_exe.exists() {
+            if let Err(err) = fs::rename(target_exe, &backup) {
+                let _ = fs::remove_file(&staged_new);
+                return Err(err.into());
+            }
+        }
+        if let Err(err) = fs::rename(&staged_new, target_exe) {
+            // Roll back the original executable so the installation is never broken.
+            if backup.exists() && !target_exe.exists() {
+                let _ = fs::rename(&backup, target_exe);
+            }
+            let _ = fs::remove_file(&staged_new);
+            return Err(err.into());
+        }
+        Ok(backup.exists().then_some(backup))
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Err(err) = fs::rename(&staged_new, target_exe) {
+            let _ = fs::remove_file(&staged_new);
+            return Err(err.into());
+        }
+        Ok(None)
+    }
+}
+
+/// Downloads, SHA-256 verifies, safely extracts, and swaps the running launcher
+/// executable in-place.
+pub fn apply_launcher_self_update<F>(
+    staging_root: &Path,
+    release: &ReleaseInfo,
+    mut on_progress: F,
+) -> Result<SelfUpdateOutcome>
+where
+    F: FnMut(DownloadProgress),
+{
+    let zip_path = download_launcher_update(staging_root, release, &mut on_progress)?;
+    let safe_name = crate::paths::sanitize_asset_filename(&release.asset.name);
+    let unpack_dir = staging_root.join("downloads").join("unpack_launcher");
+
+    on_progress(DownloadProgress {
+        component: Component::Launcher,
+        filename: safe_name.clone(),
+        downloaded_bytes: release.asset.size.unwrap_or(0),
+        total_bytes: release.asset.size,
+        stage: DownloadStage::Extracting,
+    });
+
+    if let Err(err) = extract_zip_safe(&zip_path, &unpack_dir) {
+        let _ = remove_dir_all_with_retry(&unpack_dir);
+        return Err(err);
+    }
+
+    let Some(new_bin) = find_launcher_binary_in_dir(&unpack_dir) else {
+        let _ = remove_dir_all_with_retry(&unpack_dir);
+        return Err(ReleaseError::NotFound(format!(
+            "Launcher archive '{}' did not contain '{}'",
+            release.asset.name,
+            launcher_exe_filename()
+        )));
+    };
+
+    let current_exe = std::env::current_exe()?;
+
+    on_progress(DownloadProgress {
+        component: Component::Launcher,
+        filename: safe_name.clone(),
+        downloaded_bytes: release.asset.size.unwrap_or(0),
+        total_bytes: release.asset.size,
+        stage: DownloadStage::Swapping,
+    });
+
+    let backup_path = match swap_executable_in_place(&new_bin, &current_exe) {
+        Ok(b) => b,
+        Err(err) => {
+            let _ = remove_dir_all_with_retry(&unpack_dir);
+            return Err(err);
+        }
+    };
+
+    let _ = remove_dir_all_with_retry(&unpack_dir);
+    let _ = fs::remove_file(&zip_path);
+
+    on_progress(DownloadProgress {
+        component: Component::Launcher,
+        filename: safe_name,
+        downloaded_bytes: release.asset.size.unwrap_or(0),
+        total_bytes: release.asset.size,
+        stage: DownloadStage::Complete,
+    });
+
+    Ok(SelfUpdateOutcome {
+        version: release.version.clone(),
+        tag: release.tag.clone(),
+        exe_path: current_exe,
+        backup_path,
+    })
+}
+
+/// Spawns the newly updated launcher binary with the current process arguments
+/// (excluding `--update-launcher`).
+pub fn relaunch_current_exe(exe_path: &Path) -> io::Result<()> {
+    let args: Vec<std::ffi::OsString> = std::env::args_os()
+        .skip(1)
+        .filter(|a| a != "--update-launcher")
+        .collect();
+    std::process::Command::new(exe_path).args(args).spawn()?;
+    Ok(())
+}
+
 /// Downloads, SHA-256 verifies, safely extracts, and atomically stages a release.
 pub fn download_verify_and_stage<F>(
     staging_root: &Path,
@@ -2214,5 +2448,42 @@ short_bad_hash  ignored.zip
             out.default_master.as_deref(),
             Some("master.imaginary.network:20810")
         );
+    }
+
+    #[test]
+    fn test_swap_executable_in_place_replaces_binary_and_rejects_invalid_header() {
+        let dir = temp_test_dir("self_update_swap");
+        let target = dir.join(launcher_exe_filename());
+        let new_bin = dir.join("extracted_new");
+        let bad_bin = dir.join("extracted_bad");
+
+        #[cfg(windows)]
+        let (old_bytes, new_bytes) = (b"MZold-launcher".as_slice(), b"MZnew-launcher".as_slice());
+        #[cfg(not(windows))]
+        let (old_bytes, new_bytes) = (
+            b"\x7fELFold-launcher".as_slice(),
+            b"\x7fELFnew-launcher".as_slice(),
+        );
+
+        fs::write(&target, old_bytes).unwrap();
+        fs::write(&new_bin, new_bytes).unwrap();
+        fs::write(&bad_bin, b"not-an-exe").unwrap();
+
+        assert!(swap_executable_in_place(&bad_bin, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), old_bytes);
+
+        let backup = swap_executable_in_place(&new_bin, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), new_bytes);
+        #[cfg(windows)]
+        {
+            let b = backup.expect("windows backup path");
+            assert_eq!(fs::read(&b).unwrap(), old_bytes);
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(backup.is_none());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
