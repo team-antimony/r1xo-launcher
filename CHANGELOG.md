@@ -2,6 +2,13 @@
 
 Versions follow SemVer 2.0.0 (`MAJOR.MINOR.PATCH`), tagged `vX.Y.Z`.
 
+## 0.6.3 — 2026-12-09
+
+- Redirected the local Python backend's `stdout`/`stderr` directly to `backend.log` instead of an in-process pipe
+  (with non-blocking log tailing for the UI), permanently preventing orphaned backend processes from stalling and
+  causing Error 100 lobby connection failures after the launcher exits.
+- Renamed the primary launch button from `PLAY CLIENT` to `PLAY GAME`.
+
 ## 0.6.2 — 2026-12-09
 
 - Added in-place launcher self-updating (`apply_launcher_self_update`, `--update-launcher`, and GUI relaunch) with
