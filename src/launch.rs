@@ -490,32 +490,35 @@ pub fn ensure_local_backend_with_log(
     })?;
 
     let backend_dir = client_dir.join("backend");
+    let is_bundled_python = python.starts_with(client_dir.join("python"));
     let mut cmd = Command::new(&python);
-    cmd.current_dir(&backend_dir)
-        .args([
-            "-E",
-            "-s",
-            "-m",
-            "local_auth.server",
-            "--player",
-            player_name,
-            "--port",
-            "8443",
-            "--lobby-port",
-            "3075",
-            "--discovery-port",
-            "3074",
-            "--stun-port",
-            "8000",
-            "--game-server",
-            game_server,
-        ]);
+    cmd.current_dir(&backend_dir);
+    if is_bundled_python {
+        cmd.args(["-E", "-s"]);
+    }
+    cmd.args([
+        "-m",
+        "local_auth.server",
+        "--player",
+        player_name,
+        "--port",
+        "8443",
+        "--lobby-port",
+        "3075",
+        "--discovery-port",
+        "3074",
+        "--stun-port",
+        "8000",
+        "--game-server",
+        game_server,
+    ]);
     // Wire on-demand custom-game launcher when a staged server/ sits beside or inside client_dir.
+    let server_script = custom_game_launcher_script(cfg!(windows));
     let mut server_launcher_candidates = Vec::new();
     if let Some(parent) = client_dir.parent() {
-        server_launcher_candidates.push(parent.join("server").join("start-server.ps1"));
+        server_launcher_candidates.push(parent.join("server").join(server_script));
     }
-    server_launcher_candidates.push(client_dir.join("server").join("start-server.ps1"));
+    server_launcher_candidates.push(client_dir.join("server").join(server_script));
     if let Some(launcher_path) = server_launcher_candidates.into_iter().find(|p| p.is_file()) {
         cmd.arg("--custom-game-launcher").arg(launcher_path);
     }
@@ -608,9 +611,25 @@ fn apply_no_window(cmd: &mut Command) {
     }
 }
 
+fn custom_game_launcher_script(is_windows: bool) -> &'static str {
+    if is_windows {
+        "start-server.ps1"
+    } else {
+        "start-server.sh"
+    }
+}
+
+fn find_bundled_python(client_dir: &Path, is_windows: bool) -> Option<PathBuf> {
+    let bundled = if is_windows {
+        client_dir.join("python").join("python.exe")
+    } else {
+        client_dir.join("python").join("bin").join("python3")
+    };
+    bundled.is_file().then_some(bundled)
+}
+
 fn find_python(client_dir: &Path) -> Option<PathBuf> {
-    let bundled = client_dir.join("python").join("python.exe");
-    if bundled.is_file() {
+    if let Some(bundled) = find_bundled_python(client_dir, cfg!(windows)) {
         return Some(bundled);
     }
     for name in ["python3", "python"] {
@@ -1513,6 +1532,30 @@ mod tests {
         assert_eq!(envs.get("R1MOD_STEAM").map(String::as_str), Some("1"));
         assert_eq!(envs.get("R1MOD_STEAM_APPID").map(String::as_str), Some("480"));
         assert_eq!(envs.get("R1MOD_DISABLE_CEF").map(String::as_str), Some("1"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn linux_skips_bundled_windows_python_exe_and_uses_shell_server_script() {
+        let root = std::env::temp_dir().join(format!("r1xo-py-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let py_dir = root.join("python");
+        fs::create_dir_all(&py_dir).unwrap();
+        let win_py = py_dir.join("python.exe");
+        fs::write(&win_py, b"MZ").unwrap();
+
+        assert_eq!(find_bundled_python(&root, true), Some(win_py));
+        assert_eq!(find_bundled_python(&root, false), None);
+
+        let unix_bin = py_dir.join("bin");
+        fs::create_dir_all(&unix_bin).unwrap();
+        let unix_py = unix_bin.join("python3");
+        fs::write(&unix_py, b"#!/bin/sh\n").unwrap();
+        assert_eq!(find_bundled_python(&root, false), Some(unix_py));
+
+        assert_eq!(custom_game_launcher_script(true), "start-server.ps1");
+        assert_eq!(custom_game_launcher_script(false), "start-server.sh");
 
         let _ = fs::remove_dir_all(&root);
     }
