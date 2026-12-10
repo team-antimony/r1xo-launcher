@@ -1614,6 +1614,11 @@ fn run_stage_job(proxy: &EventLoopProxy<UserEvent>, staging_root: &Path, rel: &R
         }
     } else {
         let running = is_client_or_server_running();
+        if !running && rel.component == Component::Client {
+            // Stop any lingering local_auth python.exe running out of client/python/
+            // so atomic_swap_component_dir does not hit os error 5 (Access is denied).
+            let _ = stop_client_processes();
+        }
         let res = download_verify_and_stage(staging_root, rel, running, |prog| {
             let _ = proxy.send_event(UserEvent::Bg(BgEvent::Progress(prog)));
         });
