@@ -1288,7 +1288,7 @@ pub fn extract_zip_safe(archive_path: &Path, dest_dir: &Path) -> Result<Vec<Stri
         zip::ZipArchive::new(file).map_err(|e| ReleaseError::Zip(e.to_string()))?;
 
     if dest_dir.exists() {
-        fs::remove_dir_all(dest_dir)?;
+        remove_dir_all_with_retry(dest_dir)?;
     }
     fs::create_dir_all(dest_dir)?;
 
@@ -1517,6 +1517,23 @@ fn collect_relative_files(base: &Path, dir: &Path, out: &mut Vec<String>, limit:
     }
 }
 
+fn rename_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..6 {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                last_err = Some(err);
+                if attempt < 5 {
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("failed to rename directory")))
+}
+
 /// Atomically swaps `unpack_dir` into `target_dir` while preserving user/runtime state
 /// and discarding all removed or changed files from the previous release.
 pub fn atomic_swap_component_dir(unpack_dir: &Path, target_dir: &Path) -> Result<()> {
@@ -1532,14 +1549,40 @@ pub fn atomic_swap_component_dir(unpack_dir: &Path, target_dir: &Path) -> Result
     if target_dir.exists() {
         preserve_user_state(target_dir, unpack_dir)?;
 
-        fs::rename(target_dir, &backup_dir)?;
-        if let Err(err) = fs::rename(unpack_dir, target_dir) {
-            let _ = fs::rename(&backup_dir, target_dir);
-            return Err(ReleaseError::Io(err));
+        match rename_with_retry(target_dir, &backup_dir) {
+            Ok(()) => {
+                if let Err(err) = rename_with_retry(unpack_dir, target_dir) {
+                    let _ = rename_with_retry(&backup_dir, target_dir);
+                    return Err(ReleaseError::Io(io::Error::new(
+                        err.kind(),
+                        format!(
+                            "failed to swap {} into {}: {err} (close the game/backend if running)",
+                            unpack_dir.display(),
+                            target_dir.display()
+                        ),
+                    )));
+                }
+                let _ = remove_dir_all_with_retry(&backup_dir);
+            }
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                // On Windows, an open directory handle (Explorer/terminal cwd or AV scan)
+                // blocks renaming the folder even when individual files are writable.
+                // Fall back to overlaying files in place.
+                if let Err(overlay_err) = move_dir_contents(unpack_dir, target_dir) {
+                    return Err(ReleaseError::Io(io::Error::new(
+                        overlay_err.kind(),
+                        format!(
+                            "failed to update {}: {overlay_err} (close the game/backend if running)",
+                            target_dir.display()
+                        ),
+                    )));
+                }
+                let _ = remove_dir_all_with_retry(unpack_dir);
+            }
+            Err(err) => return Err(ReleaseError::Io(err)),
         }
-        let _ = remove_dir_all_with_retry(&backup_dir);
     } else {
-        fs::rename(unpack_dir, target_dir)?;
+        rename_with_retry(unpack_dir, target_dir)?;
     }
 
     Ok(())
