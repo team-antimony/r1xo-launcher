@@ -2,8 +2,14 @@
 
 Versions follow SemVer 2.0.0 (`MAJOR.MINOR.PATCH`), tagged `vX.Y.Z`.
 
-## Unreleased
+## 0.6.2 — 2026-12-09
 
+- Added in-place launcher self-updating (`apply_launcher_self_update`, `--update-launcher`, and GUI relaunch) with
+  SHA-256 verification, executable header validation, atomic swap + rollback, and `.old` cleanup on next startup.
+- Added per-component R2 manifest fallback when any single repo's GitHub Release is unavailable.
+- Fixed Linux local backend Python discovery (skipping bundled Windows `python.exe`, keeping user `cryptography`
+  visible on system `python3`) and Unix `--custom-game-launcher` (`start-server.sh`).
+- Fixed tagged release version reporting in `build.rs` so SemVer tags (`0.6.2`) match GitHub Releases cleanly.
 - Extracted `r1xo-launcher` from `team-antimony/r1xo-client` into its own standalone repository
   (`team-antimony/r1xo-launcher`), preserving full git history and bundling icons, license, and cross-platform
   GitHub Actions release workflows.
