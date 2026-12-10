@@ -7,11 +7,11 @@
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -527,34 +527,42 @@ pub fn ensure_local_backend_with_log(
         cmd.env("R1_GAME_DIR", gdir);
         cmd.env("R1MOD_GAME_DIR", gdir);
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    apply_steam_and_cef_env(&mut cmd, steam, None);
-    apply_no_window(&mut cmd);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to start local backend ({}): {e}", python.display()))?;
-
     let default_log = backend_dir.join("backend.log");
     let log_file_path = backend_log_path.unwrap_or(&default_log);
     if let Some(parent) = log_file_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let log_writer = OpenOptions::new()
+    let initial_offset = fs::metadata(log_file_path).map(|m| m.len()).unwrap_or(0);
+    // Redirect stdout/stderr directly to backend.log (not an in-process pipe) so an
+    // orphaned backend never stalls or hits BrokenPipeError after the launcher exits.
+    let (stdout_cfg, stderr_cfg) = match OpenOptions::new()
         .create(true)
         .append(true)
         .open(log_file_path)
-        .ok()
-        .map(BufWriter::new);
-    let shared_log = Arc::new(Mutex::new(log_writer));
+    {
+        Ok(out_file) => match out_file.try_clone() {
+            Ok(err_file) => (Stdio::from(out_file), Stdio::from(err_file)),
+            Err(_) => (Stdio::from(out_file), Stdio::null()),
+        },
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(stdout_cfg)
+        .stderr(stderr_cfg);
+    apply_steam_and_cef_env(&mut cmd, steam, None);
+    apply_no_window(&mut cmd);
 
-    if let Some(stdout) = child.stdout.take() {
-        pipe_stream_to_log(stdout, "[backend] ", log_tx.clone(), Arc::clone(&shared_log));
-    }
-    if let Some(stderr) = child.stderr.take() {
-        pipe_stream_to_log(stderr, "[backend] ", log_tx, shared_log);
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to start local backend ({}): {e}", python.display()))?;
+
+    if let Some(tx) = log_tx {
+        tail_log_file_to_channel(
+            log_file_path.to_path_buf(),
+            initial_offset,
+            "[backend] ",
+            tx,
+        );
     }
 
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -570,28 +578,41 @@ pub fn ensure_local_backend_with_log(
     Ok(Some(child))
 }
 
-fn pipe_stream_to_log<R: Read + Send + 'static>(
-    stream: R,
+/// Tails newly appended lines from `log_path` into `log_tx` until the receiver
+/// disconnects (launcher exits). Never owns or blocks the child process's stdio.
+fn tail_log_file_to_channel(
+    log_path: PathBuf,
+    mut offset: u64,
     prefix: &'static str,
-    log_tx: Option<mpsc::Sender<String>>,
-    log_file: Arc<Mutex<Option<BufWriter<File>>>>,
+    log_tx: mpsc::Sender<String>,
 ) {
-    thread::spawn(move || {
-        let reader = BufReader::new(stream);
-        for line in reader.lines().map_while(Result::ok) {
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_millis(250));
+        let Ok(mut file) = File::open(&log_path) else {
+            continue;
+        };
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if len < offset {
+            offset = 0;
+        }
+        if len == offset {
+            continue;
+        }
+        if file.seek(SeekFrom::Start(offset)).is_err() {
+            continue;
+        }
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        while let Ok(n) = reader.read_line(&mut line) {
+            if n == 0 {
+                break;
+            }
+            offset += n as u64;
             let trimmed = line.trim_end();
-            if trimmed.is_empty() {
-                continue;
+            if !trimmed.is_empty() && log_tx.send(format!("{prefix}{trimmed}")).is_err() {
+                return;
             }
-            if let Ok(mut guard) = log_file.lock() {
-                if let Some(writer) = guard.as_mut() {
-                    let _ = writeln!(writer, "{trimmed}");
-                    let _ = writer.flush();
-                }
-            }
-            if let Some(tx) = &log_tx {
-                let _ = tx.send(format!("{prefix}{trimmed}"));
-            }
+            line.clear();
         }
     });
 }

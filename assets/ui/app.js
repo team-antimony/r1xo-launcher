@@ -528,7 +528,7 @@
     } else {
       playBtn.className = "btn btn-primary btn-cta";
       playBtn.disabled = lastBusy || det.status !== "verified";
-      $("btn-play-label").textContent = lastBusy ? "WORKING…" : "PLAY CLIENT";
+      $("btn-play-label").textContent = lastBusy ? "WORKING…" : "PLAY GAME";
       playIc.innerHTML = lastBusy ? '<use href="#ic-refresh" />' : '<use href="#ic-play" />';
     }
     playIc.classList.toggle("ic-spin", lastBusy);
