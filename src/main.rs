@@ -344,6 +344,8 @@ fn run_cli_client(cli: &CliArgs, paths: &StagingPaths) -> ExitCode {
         wait: !cli.no_wait,
     };
 
+    let _ = ini.sync_to_client_dir(&paths.client_dir);
+
     match launch_client(&opts) {
         Ok(outcome) => {
             for l in outcome.logs {

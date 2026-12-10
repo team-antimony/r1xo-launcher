@@ -28,7 +28,11 @@ const PRESERVED_RELATIVE_PATHS: &[&str] = &[
     "client/r1xo.ini",
     "profiles",
     "backend/state",
+    "backend/pki",
     "build/profiles319.sqlite3",
+    "steam_api.dll",
+    "steam_api64.dll",
+    "steam_appid.txt",
     "server/data/local.json",
     "server/data/state/profiles",
     "server/userraw",
@@ -1408,6 +1412,111 @@ fn preserve_user_state(existing_dir: &Path, new_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn move_dir_contents(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if src_path.is_dir() {
+            if dst_path.is_dir() {
+                move_dir_contents(&src_path, &dst_path)?;
+                let _ = fs::remove_dir(&src_path);
+            } else {
+                if dst_path.exists() {
+                    let _ = fs::remove_file(&dst_path);
+                }
+                if fs::rename(&src_path, &dst_path).is_err() {
+                    copy_dir_recursive(&src_path, &dst_path)?;
+                    remove_dir_all_with_retry(&src_path)?;
+                }
+            }
+        } else {
+            if dst_path.exists() {
+                let _ = fs::remove_file(&dst_path);
+            }
+            if fs::rename(&src_path, &dst_path).is_err() {
+                fs::copy(&src_path, &dst_path)?;
+                let _ = fs::remove_file(&src_path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Flattens common archive wrapper layouts inside `unpack_dir` so staged
+/// components always land at `<staging>/<component>/`:
+/// 1. Unwraps any single top-level wrapper folder (e.g. `r1xo-client/`, `r1xo-server/`).
+/// 2. For `Server`: hoists nested `server/` when `server/start-server.ps1` or `server/bin/`
+///    is present and no `bin/` or `start-server.ps1` exists at the root.
+/// 3. For `Client`: merges nested `client/` DLL folder into the root when `client/r1xo.dll`
+///    exists and no `r1xo.dll` exists at the root.
+pub fn normalize_unpacked_component_dir(unpack_dir: &Path, component: Component) -> io::Result<()> {
+    // 1. Strip single-directory wrapper(s) (up to 2 levels defensively).
+    for _ in 0..2 {
+        let entries: Vec<_> = fs::read_dir(unpack_dir)?
+            .filter_map(|e| e.ok())
+            .collect();
+        if entries.len() == 1 && entries[0].path().is_dir() {
+            let wrapper = entries[0].path();
+            move_dir_contents(&wrapper, unpack_dir)?;
+            let _ = remove_dir_all_with_retry(&wrapper);
+        } else {
+            break;
+        }
+    }
+
+    // 2. Drop-in server archives place runtime files under `server/`.
+    if component == Component::Server {
+        let nested_server = unpack_dir.join("server");
+        let root_ready = unpack_dir.join("bin").is_dir()
+            || unpack_dir.join("start-server.ps1").is_file()
+            || unpack_dir.join("start-server.sh").is_file();
+        let nested_ready = nested_server.is_dir()
+            && (nested_server.join("bin").is_dir()
+                || nested_server.join("start-server.ps1").is_file()
+                || nested_server.join("start-server.sh").is_file());
+        if !root_ready && nested_ready {
+            move_dir_contents(&nested_server, unpack_dir)?;
+            let _ = remove_dir_all_with_retry(&nested_server);
+        }
+    }
+
+    // 3. Drop-in client archives place DLLs under `client/` alongside `backend/` and `python/`.
+    if component == Component::Client {
+        let nested_client = unpack_dir.join("client");
+        let root_has_dll = unpack_dir.join("r1xo.dll").is_file();
+        let nested_has_dll = nested_client.join("r1xo.dll").is_file();
+        if !root_has_dll && nested_has_dll {
+            move_dir_contents(&nested_client, unpack_dir)?;
+            let _ = remove_dir_all_with_retry(&nested_client);
+        }
+    }
+
+    Ok(())
+}
+
+fn collect_relative_files(base: &Path, dir: &Path, out: &mut Vec<String>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for p in paths {
+        if out.len() >= limit {
+            break;
+        }
+        if p.is_dir() {
+            collect_relative_files(base, &p, out, limit);
+        } else if let Ok(rel) = p.strip_prefix(base) {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
 /// Atomically swaps `unpack_dir` into `target_dir` while preserving user/runtime state
 /// and discarding all removed or changed files from the previous release.
 pub fn atomic_swap_component_dir(unpack_dir: &Path, target_dir: &Path) -> Result<()> {
@@ -1789,14 +1898,18 @@ where
         stage: DownloadStage::Extracting,
     });
 
-    let extracted_files = match extract_zip_safe(&part_path, &unpack_dir) {
-        Ok(files) => files,
-        Err(err) => {
-            let _ = remove_dir_all_with_retry(&unpack_dir);
-            return Err(err);
-        }
-    };
+    if let Err(err) = extract_zip_safe(&part_path, &unpack_dir) {
+        let _ = remove_dir_all_with_retry(&unpack_dir);
+        return Err(err);
+    }
     let _ = fs::remove_file(&part_path);
+
+    if let Err(err) = normalize_unpacked_component_dir(&unpack_dir, release.component) {
+        let _ = remove_dir_all_with_retry(&unpack_dir);
+        return Err(err.into());
+    }
+    let mut key_files = Vec::new();
+    collect_relative_files(&unpack_dir, &unpack_dir, &mut key_files, 16);
 
     on_progress(DownloadProgress {
         component: release.component,
@@ -1811,7 +1924,6 @@ where
         return Err(err);
     }
 
-    let key_files = extracted_files.into_iter().take(16).collect();
     let installed = InstalledComponent {
         version: release.version.clone(),
         tag: release.tag.clone(),
@@ -2485,5 +2597,38 @@ short_bad_hash  ignored.zip
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_normalize_unpacked_component_dir_flattens_dropin_client_and_server() {
+        // Nested client archive: r1xo-client/{client/r1xo.dll, backend/local_auth/server.py, python/python.exe}
+        let client_unpack = temp_test_dir("norm_client");
+        fs::create_dir_all(client_unpack.join("r1xo-client/client")).unwrap();
+        fs::create_dir_all(client_unpack.join("r1xo-client/backend/local_auth")).unwrap();
+        fs::create_dir_all(client_unpack.join("r1xo-client/python")).unwrap();
+        fs::write(client_unpack.join("r1xo-client/client/r1xo.dll"), b"dll").unwrap();
+        fs::write(client_unpack.join("r1xo-client/backend/local_auth/server.py"), b"py").unwrap();
+        fs::write(client_unpack.join("r1xo-client/python/python.exe"), b"MZ").unwrap();
+
+        normalize_unpacked_component_dir(&client_unpack, Component::Client).unwrap();
+        assert!(client_unpack.join("r1xo.dll").is_file());
+        assert!(client_unpack.join("backend/local_auth/server.py").is_file());
+        assert!(client_unpack.join("python/python.exe").is_file());
+        assert!(!client_unpack.join("r1xo-client").exists());
+
+        // Nested server archive: r1xo-server/{host.cmd, server/{start-server.ps1, bin/codoMP_319.exe}}
+        let server_unpack = temp_test_dir("norm_server");
+        fs::create_dir_all(server_unpack.join("r1xo-server/server/bin")).unwrap();
+        fs::write(server_unpack.join("r1xo-server/host.cmd"), b"cmd").unwrap();
+        fs::write(server_unpack.join("r1xo-server/server/start-server.ps1"), b"ps1").unwrap();
+        fs::write(server_unpack.join("r1xo-server/server/bin/codoMP_319.exe"), b"MZ").unwrap();
+
+        normalize_unpacked_component_dir(&server_unpack, Component::Server).unwrap();
+        assert!(server_unpack.join("start-server.ps1").is_file());
+        assert!(server_unpack.join("bin/codoMP_319.exe").is_file());
+        assert!(!server_unpack.join("r1xo-server").exists());
+
+        let _ = fs::remove_dir_all(&client_unpack);
+        let _ = fs::remove_dir_all(&server_unpack);
     }
 }

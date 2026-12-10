@@ -495,6 +495,7 @@ impl LauncherState {
         if let Err(err) = self.ini.save(&self.paths.ini_path) {
             self.push_log(webview, format!("Failed to save r1xo.ini: {err}"));
         }
+        let _ = self.ini.sync_to_client_dir(&self.paths.client_dir);
         let prof_path = profile_ini_path(&self.paths.profiles_dir, &self.active_profile);
         if let Err(err) = self.ini.save(&prof_path) {
             self.push_log(
@@ -543,6 +544,7 @@ impl LauncherState {
             return;
         }
         let _ = next.save(&path);
+        let _ = next.sync_to_client_dir(&self.paths.client_dir);
         self.ini = next;
         self.active_profile = safe.clone();
         self.profiles = list_profiles(&self.paths.profiles_dir);

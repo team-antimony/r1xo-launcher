@@ -188,6 +188,27 @@ impl R1IniConfig {
         atomic_write_string(path, &self.to_ini_string())
     }
 
+    /// Merges all `[r1xo]` settings from this launcher INI into `<client_dir>/r1xo.ini`
+    /// so `r1xo.dll` sees Discord, Steam, master, input, and UI preferences while
+    /// preserving any client-written keys (such as `input_chat_keys_default`).
+    pub fn sync_to_client_dir(&self, client_dir: &Path) -> io::Result<()> {
+        if !client_dir.is_dir() {
+            return Ok(());
+        }
+        let target = client_dir.join("r1xo.ini");
+        let mut merged = Self::load_or_default(&target);
+        if let Some(src_section) = self.sections.get(Self::SECTION) {
+            let dst_section = merged
+                .sections
+                .entry(Self::SECTION.to_string())
+                .or_default();
+            for (k, v) in src_section {
+                dst_section.insert(k.clone(), v.clone());
+            }
+        }
+        merged.save(&target)
+    }
+
     pub fn get(&self, key: &str) -> Option<&str> {
         self.sections
             .get(Self::SECTION)
@@ -530,6 +551,28 @@ foo=bar
         assert!(reparsed.client_disable_cef());
         assert!(!reparsed.input_raw());
         assert!(!reparsed.input_gamepad());
+    }
+
+    #[test]
+    fn sync_to_client_dir_propagates_discord_and_preserves_client_keys() {
+        let dir = std::env::temp_dir().join(format!("r1xo-ini-sync-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let client_ini = dir.join("r1xo.ini");
+        fs::write(&client_ini, "[r1xo]\ninput_chat_keys_default=1\n").unwrap();
+
+        let mut launcher_ini = R1IniConfig::default();
+        launcher_ini.set_discord(true);
+        launcher_ini.set_master("master.imaginary.network:20810");
+        launcher_ini.sync_to_client_dir(&dir).unwrap();
+
+        let synced = R1IniConfig::load_or_default(&client_ini);
+        assert!(synced.discord());
+        assert_eq!(synced.get("discord_app_id"), Some(DISCORD_APP_ID));
+        assert_eq!(synced.get("input_chat_keys_default"), Some("1"));
+        assert_eq!(synced.master(), "master.imaginary.network:20810");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
