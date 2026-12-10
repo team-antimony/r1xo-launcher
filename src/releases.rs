@@ -26,6 +26,12 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const PRESERVED_RELATIVE_PATHS: &[&str] = &[
     "r1xo.ini",
     "client/r1xo.ini",
+    "r1_english_319.txt",
+    "r1_english.txt",
+    "custom_localization.txt",
+    "client/r1_english_319.txt",
+    "client/r1_english.txt",
+    "client/custom_localization.txt",
     "profiles",
     "backend/state",
     "backend/pki",
