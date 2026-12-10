@@ -2,6 +2,15 @@
 
 Versions follow SemVer 2.0.0 (`MAJOR.MINOR.PATCH`), tagged `vX.Y.Z`.
 
+## 0.6.4 — 2026-12-09
+
+- Normalized unpacked client and server archives (`normalize_unpacked_component_dir`) so drop-in zips with wrapper
+  folders (`r1xo-client/client/*`, `r1xo-server/server/*`) always stage cleanly into `<staging>/client/` and
+  `<staging>/server/` alongside flat archives.
+- Synced launcher `r1xo.ini` settings into `<client_dir>/r1xo.ini` on save, profile switch, and launch (preserving
+  client-written keys) so `r1xo.dll` receives Discord Rich Presence, Steam, master, input, and UI settings.
+- Preserved `steam_api.dll`, `steam_api64.dll`, `steam_appid.txt`, and `backend/pki` across client updates.
+
 ## 0.6.3 — 2026-12-09
 
 - Redirected the local Python backend's `stdout`/`stderr` directly to `backend.log` instead of an in-process pipe
