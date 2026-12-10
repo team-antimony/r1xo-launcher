@@ -469,9 +469,12 @@ pub fn ensure_local_backend_with_log(
         return Ok(None);
     }
 
-    if tcp_port_open(8443) && tcp_port_open(3075) {
-        logs.push("local backend already listening on 8443/3075".to_string());
-        return Ok(None);
+    if tcp_port_open(8443) || tcp_port_open(3075) {
+        if let Some(pid) = stop_local_backend() {
+            logs.push(format!(
+                "stopped stale local backend (PID {pid}); restarting for {player_name}"
+            ));
+        }
     }
 
     // Fail fast with an actionable message if another process holds one of the backend's TCP ports.
@@ -784,7 +787,7 @@ pub fn launch_client_with_log(
         env_sdk.as_deref(),
         &opts.client_dir,
     );
-    let _backend_child = ensure_local_backend_with_log(
+    let mut backend_child = ensure_local_backend_with_log(
         &opts.client_dir,
         Some(&opts.game_dir),
         &opts.player_name,
@@ -866,9 +869,28 @@ pub fn launch_client_with_log(
             .map_err(|e| format!("failed waiting for client: {e}"))?;
         let code = status.code();
         logs.push(format!("client exited with {:?}", code));
+        if let Some(mut backend) = backend_child.take() {
+            let _ = backend.kill();
+            let _ = backend.wait();
+            logs.push("stopped local backend after client exit".to_string());
+        }
         return Ok(LaunchOutcome {
             child: None,
             exit_code: code,
+            logs,
+        });
+    }
+
+    if let Some(mut backend) = backend_child.take() {
+        let mut game = child;
+        thread::spawn(move || {
+            let _ = game.wait();
+            let _ = backend.kill();
+            let _ = backend.wait();
+        });
+        return Ok(LaunchOutcome {
+            child: None,
+            exit_code: None,
             logs,
         });
     }
@@ -1304,6 +1326,20 @@ fn kill_by_pid(pid: u32) -> bool {
             .status()
             .is_ok_and(|s| s.success())
     }
+}
+
+/// Terminates any lingering local Python backend listening on TCP 8443 or 3075
+/// and waits briefly for the ports to release. Returns the killed PID if one was found.
+pub fn stop_local_backend() -> Option<u32> {
+    let pid = find_backend_listener_pid()?;
+    if !kill_by_pid(pid) {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && (tcp_port_open(8443) || tcp_port_open(3075)) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    Some(pid)
 }
 
 /// Finds the PID of a local Python backend listening on TCP 8443 or 3075.

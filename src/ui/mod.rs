@@ -22,8 +22,8 @@ use crate::detect::{
 };
 use crate::launch::{
     detect_running_processes, is_client_or_server_running, launch_client_with_log, launch_server,
-    stop_client_processes, stop_server_processes, ClientLaunchOptions, RunningProcesses,
-    ServerLaunchOptions, VideoOptions,
+    stop_client_processes, stop_local_backend, stop_server_processes, ClientLaunchOptions,
+    RunningProcesses, ServerLaunchOptions, VideoOptions,
 };
 use crate::paths::{sanitize_user_path, StagingPaths};
 use crate::releases::{
@@ -1881,6 +1881,9 @@ pub fn run_gui(cli: CliArgs, paths: StagingPaths) -> Result<(), String> {
                 ..
             } => {
                 let _ = state.prefs.save(&state.paths.launcher_json);
+                if !detect_running_processes().client {
+                    let _ = stop_local_backend();
+                }
                 *control_flow = ControlFlow::Exit;
             }
             Event::UserEvent(UserEvent::Ipc(raw)) => {
