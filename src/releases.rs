@@ -26,11 +26,7 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const PRESERVED_RELATIVE_PATHS: &[&str] = &[
     "r1xo.ini",
     "client/r1xo.ini",
-    "r1_english_319.txt",
-    "r1_english.txt",
     "custom_localization.txt",
-    "client/r1_english_319.txt",
-    "client/r1_english.txt",
     "client/custom_localization.txt",
     "profiles",
     "backend/state",
@@ -43,6 +39,17 @@ const PRESERVED_RELATIVE_PATHS: &[&str] = &[
     "server/data/state/profiles",
     "server/userraw",
     "userraw",
+];
+
+/// Base shipped localization files: when the new release ships an updated
+/// `r1_english_319.txt` / `r1_english.txt`, the new release copy wins so
+/// translation fixes apply cleanly; if an archive omits it, any existing local
+/// copy is carried over as a fallback.
+const PRESERVED_IF_MISSING_PATHS: &[&str] = &[
+    "r1_english_319.txt",
+    "r1_english.txt",
+    "client/r1_english_319.txt",
+    "client/r1_english.txt",
 ];
 
 /// Mixed shipped+user directories: any file shipped in the new release always
@@ -1407,6 +1414,20 @@ fn preserve_user_state(existing_dir: &Path, new_dir: &Path) -> io::Result<()> {
             fs::copy(&src, &dst)?;
         }
     }
+    for rel in PRESERVED_IF_MISSING_PATHS {
+        let src = existing_dir.join(rel);
+        if !src.is_file() {
+            continue;
+        }
+        let dst = new_dir.join(rel);
+        if dst.exists() {
+            continue;
+        }
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&src, &dst)?;
+    }
     for rel in PRESERVED_CUSTOM_ONLY_DIRS {
         let src = existing_dir.join(rel);
         if !src.is_dir() {
@@ -2679,5 +2700,39 @@ short_bad_hash  ignored.zip
 
         let _ = fs::remove_dir_all(&client_unpack);
         let _ = fs::remove_dir_all(&server_unpack);
+    }
+
+    #[test]
+    fn test_preserve_user_state_updates_shipped_english_and_keeps_custom_localization() {
+        let existing = temp_test_dir("loc_existing");
+        let incoming_with_en = temp_test_dir("loc_incoming_with_en");
+        let incoming_without_en = temp_test_dir("loc_incoming_without_en");
+
+        fs::write(existing.join("r1_english_319.txt"), b"MENU_PLAY\tOld Play\n").unwrap();
+        fs::write(existing.join("custom_localization.txt"), b"MENU_PLAY\tMy Custom Play\n").unwrap();
+
+        // 1. Incoming release ships updated r1_english_319.txt -> new shipped copy wins,
+        //    while user's custom_localization.txt override is preserved.
+        fs::write(incoming_with_en.join("r1_english_319.txt"), b"MENU_PLAY\tNew Full Play\n").unwrap();
+        preserve_user_state(&existing, &incoming_with_en).unwrap();
+        assert_eq!(
+            fs::read(incoming_with_en.join("r1_english_319.txt")).unwrap(),
+            b"MENU_PLAY\tNew Full Play\n"
+        );
+        assert_eq!(
+            fs::read(incoming_with_en.join("custom_localization.txt")).unwrap(),
+            b"MENU_PLAY\tMy Custom Play\n"
+        );
+
+        // 2. Incoming archive omits r1_english_319.txt -> existing copy is kept as fallback.
+        preserve_user_state(&existing, &incoming_without_en).unwrap();
+        assert_eq!(
+            fs::read(incoming_without_en.join("r1_english_319.txt")).unwrap(),
+            b"MENU_PLAY\tOld Play\n"
+        );
+
+        let _ = fs::remove_dir_all(&existing);
+        let _ = fs::remove_dir_all(&incoming_with_en);
+        let _ = fs::remove_dir_all(&incoming_without_en);
     }
 }
