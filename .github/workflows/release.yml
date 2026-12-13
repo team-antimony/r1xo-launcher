@@ -128,21 +128,39 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: Combine SHA256SUMS.txt
+      - name: Combine SHA256SUMS.txt & extract CHANGELOG notes
         shell: bash
         run: |
           set -euo pipefail
+          VER="${GITHUB_REF#refs/tags/v}"
+          python3 - "$VER" <<'PY'
+          import re, sys, pathlib
+          ver = sys.argv[1]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8") if pathlib.Path("CHANGELOG.md").is_file() else ""
+          pat = re.compile(rf"^##\s+{re.escape(ver)}(?:\s+-\s+\d{{4}}-\d{{2}}-\d{{2}})?\s*$", re.M)
+          m = pat.search(text)
+          body = ""
+          if m:
+              rest = text[m.end():]
+              nxt = re.search(r"^##\s+", rest, re.M)
+              body = (rest[:nxt.start()] if nxt else rest).strip()
+          pathlib.Path("RELEASE_NOTES.md").write_text((body + "\n") if body else f"r1xo Launcher {ver}\n", encoding="utf-8")
+          PY
           cd dist
           cat *.sha256 | sort -k2 > SHA256SUMS.txt
           rm -f *.sha256
 
       - uses: softprops/action-gh-release@v2
         with:
+          name: r1xo Launcher ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
           draft: false
           generate_release_notes: true
           files: |
