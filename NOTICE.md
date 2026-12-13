@@ -19,8 +19,9 @@ What the tools here do:
 - `backend/` is a local stand-in for the online services the client talks to; its certificates and keys are
   generated on your PC.
 
-Files you may add yourself, and which r1xo never ships: a translation of the game's text (`r1_english.txt` and `custom_localization.txt`, read by
-`cx_loc`), inspect animations from your own 3.19.26.22 install (`r1_xanims_319.bin`), and the tables in `data\`.
+Release packages include the official English localization overlay (`r1xo-english.txt`, kept out of this git repository);
+files you may add yourself include user-supplied localization overrides or third-party language packs (`custom_localization.txt`,
+read by `cx_loc`), inspect animations from your own 3.19.26.22 install (`r1_xanims_319.bin`), and the tables in `data\`.
 
 ## Third-party code
 
