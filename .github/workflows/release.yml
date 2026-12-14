@@ -53,7 +53,29 @@ jobs:
           }
           $zip = "r1xo-launcher-$ver-${{ matrix.target }}.zip"
           New-Item -ItemType Directory -Force dist/pkg, dist/out | Out-Null
-          Copy-Item "target/${{ matrix.rust_target }}/release/r1xo.exe", LICENSE, NOTICE.md dist/pkg/
+          Copy-Item "target/${{ matrix.rust_target }}/release/r1xo.exe", LICENSE, NOTICE.md, CHANGELOG.md dist/pkg/
+          $pkgReadme = @"
+          # r1xo Launcher $ver (${{ matrix.target }})
+
+          > **Pre-release disclaimer:** r1xo is unfinished software under active development, provided "as is" without
+          > warranty. Features, configuration formats, and compatibility with client or server builds may be incomplete
+          > or change between releases.
+
+          This archive contains the standalone **r1xo Launcher** executable (`r1xo.exe`) for **Call of Duty: Online
+          3.19.26.22** (build `1649370`). It contains **no retail game files** and is not affiliated with, authorized,
+          or endorsed by Activision or Tencent.
+
+          ## Quick start
+
+          1. Extract `r1xo.exe` to a writable folder and run it (requires Microsoft Edge WebView2 on Windows).
+          2. Open the **Releases** tab to download and stage **r1xo Client** (and optionally **r1xo Server**).
+          3. On the **Play** tab, browse to your own local **Call of Duty: Online 3.19.26.22** folder and click
+             **Play Client**.
+
+          Documentation: https://r1xo.imaginary.network/docs
+          See `NOTICE.md` for third-party attributions and `LICENSE` (`GPL-3.0-only`) for licensing terms.
+          "@ -replace '(?m)^          ', ''
+          Set-Content dist/pkg/README.md -Value $pkgReadme -Encoding UTF8
           Compress-Archive -Path dist/pkg/* -DestinationPath "dist/out/$zip"
           $hash = (Get-FileHash "dist/out/$zip" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $zip" | Set-Content "dist/out/$zip.sha256" -Encoding ASCII
@@ -112,8 +134,31 @@ jobs:
           mkdir -p dist/pkg dist/out
           cp target/release/r1xo dist/pkg/r1xo
           chmod 0755 dist/pkg/r1xo
-          cp LICENSE NOTICE.md dist/pkg/
-          (cd dist/pkg && zip -9 -r "../out/${ZIP}" r1xo LICENSE NOTICE.md)
+          cp LICENSE NOTICE.md CHANGELOG.md dist/pkg/
+          cat > dist/pkg/README.md <<EOF
+          # r1xo Launcher ${VER} (${{ matrix.target }})
+
+          > **Pre-release disclaimer:** r1xo is unfinished software under active development, provided "as is" without
+          > warranty. Features, configuration formats, and compatibility with client or server builds may be incomplete
+          > or change between releases.
+
+          This archive contains the standalone **r1xo Launcher** executable (\`r1xo\`) for **Call of Duty: Online
+          3.19.26.22** (build \`1649370\`). It contains **no retail game files** and is not affiliated with, authorized,
+          or endorsed by Activision or Tencent.
+
+          ## Quick start
+
+          1. Run \`./r1xo\` (requires GTK3 / WebKit2GTK for the GUI, or pass \`--cli\` for headless mode; Wine or Proton
+             is used to launch the Windows game executable).
+          2. Open the **Releases** tab to download and stage **r1xo Client** (and optionally **r1xo Server**).
+          3. On the **Play** tab, select your own local **Call of Duty: Online 3.19.26.22** folder and click
+             **Play Client**.
+
+          Documentation: https://r1xo.imaginary.network/docs
+          See \`NOTICE.md\` for third-party attributions and \`LICENSE\` (\`GPL-3.0-only\`) for licensing terms.
+          EOF
+          sed -i 's/^          //' dist/pkg/README.md
+          (cd dist/pkg && zip -9 -r "../out/${ZIP}" r1xo README.md LICENSE NOTICE.md CHANGELOG.md)
           sha256sum "dist/out/${ZIP}" | sed 's|dist/out/||' | tee "dist/out/${ZIP}.sha256"
 
       - uses: actions/upload-artifact@v4

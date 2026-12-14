@@ -6,6 +6,10 @@ Cross-platform native WebView launcher (`tao` + `wry`) for **r1xo** (**Call of D
 > r1xo ships **no game files**. Supply your own clean retail Call of Duty: Online `3.19.26.22` installation.
 > r1xo is an independent open-source project and is not affiliated with, authorized, or endorsed by Activision or Tencent.
 
+**Pre-release status:** `r1xo-launcher` is unfinished pre-release software under active development, provided "as is"
+without warranty. Features, configuration formats, and compatibility with client or server releases may change between
+versions. See [CHANGELOG.md](CHANGELOG.md) and [NOTICE.md](NOTICE.md).
+
 ## Related repositories
 
 - **Launcher (this repo):** [team-antimony/r1xo-launcher](https://github.com/team-antimony/r1xo-launcher) (`GPL-3.0-only`)
