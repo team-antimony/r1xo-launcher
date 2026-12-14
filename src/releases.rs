@@ -770,6 +770,13 @@ fn build_github_release_info(
     }
 }
 
+fn is_auxiliary_archive_name(low: &str) -> bool {
+    low.ends_with("-symbols.zip")
+        || low.ends_with("-debug.zip")
+        || low.ends_with("-pdb.zip")
+        || low.contains("-symbols-")
+}
+
 fn parse_github_release_for_components(
     rel: &GitHubRelease,
     sums: &[(String, String)],
@@ -782,7 +789,9 @@ fn parse_github_release_for_components(
         .iter()
         .find(|a| {
             let low = a.name.to_ascii_lowercase();
-            low.starts_with("r1xo-launcher-") && low.ends_with(&target_suffix)
+            low.starts_with("r1xo-launcher-")
+                && low.ends_with(&target_suffix)
+                && !is_auxiliary_archive_name(&low)
         })
         .map(|a| build_github_release_info(Component::Launcher, rel, a, sums, channel));
 
@@ -791,7 +800,9 @@ fn parse_github_release_for_components(
         .iter()
         .find(|a| {
             let low = a.name.to_ascii_lowercase();
-            low.starts_with("r1xo-client-") && low.ends_with(".zip")
+            low.starts_with("r1xo-client-")
+                && low.ends_with(".zip")
+                && !is_auxiliary_archive_name(&low)
         })
         .map(|a| build_github_release_info(Component::Client, rel, a, sums, channel));
 
@@ -800,7 +811,9 @@ fn parse_github_release_for_components(
         .iter()
         .find(|a| {
             let low = a.name.to_ascii_lowercase();
-            low.starts_with("r1xo-server-") && low.ends_with(".zip")
+            low.starts_with("r1xo-server-")
+                && low.ends_with(".zip")
+                && !is_auxiliary_archive_name(&low)
         })
         .map(|a| build_github_release_info(Component::Server, rel, a, sums, channel));
 
@@ -1530,6 +1543,34 @@ pub fn normalize_unpacked_component_dir(unpack_dir: &Path, component: Component)
     Ok(())
 }
 
+/// Validates that a normalized unpacked component directory actually carries its
+/// required runtime payload before atomically swapping it over an existing install
+/// (preventing a symbols-only or incomplete archive from wiping `<staging>/<component>/`).
+pub fn validate_unpacked_component_dir(unpack_dir: &Path, component: Component) -> Result<()> {
+    match component {
+        Component::Client => {
+            if !unpack_dir.join("r1xo.dll").is_file() {
+                return Err(ReleaseError::Zip(
+                    "invalid client release archive: missing r1xo.dll".to_string(),
+                ));
+            }
+        }
+        Component::Server => {
+            let has_bin = unpack_dir.join("bin").join("codoMP_319.exe").is_file()
+                || unpack_dir.join("bin").join("codoMP_319").is_file();
+            let has_launcher = unpack_dir.join("start-server.ps1").is_file()
+                || unpack_dir.join("start-server.sh").is_file();
+            if !has_bin || !has_launcher {
+                return Err(ReleaseError::Zip(
+                    "invalid server release archive: missing bin/codoMP_319(.exe) or start-server script".to_string(),
+                ));
+            }
+        }
+        Component::Launcher => {}
+    }
+    Ok(())
+}
+
 fn collect_relative_files(base: &Path, dir: &Path, out: &mut Vec<String>, limit: usize) {
     if out.len() >= limit {
         return;
@@ -1984,6 +2025,10 @@ where
     if let Err(err) = normalize_unpacked_component_dir(&unpack_dir, release.component) {
         let _ = remove_dir_all_with_retry(&unpack_dir);
         return Err(err.into());
+    }
+    if let Err(err) = validate_unpacked_component_dir(&unpack_dir, release.component) {
+        let _ = remove_dir_all_with_retry(&unpack_dir);
+        return Err(err);
     }
     let mut key_files = Vec::new();
     collect_relative_files(&unpack_dir, &unpack_dir, &mut key_files, 16);
@@ -2743,5 +2788,65 @@ short_bad_hash  ignored.zip
         let _ = fs::remove_dir_all(&existing);
         let _ = fs::remove_dir_all(&incoming_with_en);
         let _ = fs::remove_dir_all(&incoming_without_en);
+    }
+
+    #[test]
+    fn test_parse_github_release_skips_symbols_and_debug_archives() {
+        let rel = GitHubRelease {
+            tag_name: "v0.7.4".to_string(),
+            draft: false,
+            prerelease: false,
+            published_at: None,
+            body: None,
+            assets: vec![
+                GitHubAsset {
+                    name: "r1xo-client-0.7.4-symbols.zip".to_string(),
+                    browser_download_url: "https://example.com/r1xo-client-0.7.4-symbols.zip".to_string(),
+                    size: Some(100),
+                    digest: None,
+                },
+                GitHubAsset {
+                    name: "r1xo-client-0.7.4.zip".to_string(),
+                    browser_download_url: "https://example.com/r1xo-client-0.7.4.zip".to_string(),
+                    size: Some(200),
+                    digest: None,
+                },
+                GitHubAsset {
+                    name: "r1xo-server-0.7.4-symbols.zip".to_string(),
+                    browser_download_url: "https://example.com/r1xo-server-0.7.4-symbols.zip".to_string(),
+                    size: Some(300),
+                    digest: None,
+                },
+                GitHubAsset {
+                    name: "r1xo-server-0.7.4.zip".to_string(),
+                    browser_download_url: "https://example.com/r1xo-server-0.7.4.zip".to_string(),
+                    size: Some(400),
+                    digest: None,
+                },
+            ],
+        };
+
+        let (_, client, server) =
+            parse_github_release_for_components(&rel, &[], ReleaseChannel::Release, "windows-x86_64");
+        assert_eq!(client.expect("client asset").asset.name, "r1xo-client-0.7.4.zip");
+        assert_eq!(server.expect("server asset").asset.name, "r1xo-server-0.7.4.zip");
+    }
+
+    #[test]
+    fn test_validate_unpacked_component_dir_rejects_symbols_only_archive() {
+        let sym_dir = temp_test_dir("sym_only");
+        fs::write(sym_dir.join("codoMP_319_debug.exe"), b"MZ").unwrap();
+        fs::write(sym_dir.join("codoMP_319_debug.map"), b"map").unwrap();
+        assert!(validate_unpacked_component_dir(&sym_dir, Component::Server).is_err());
+        assert!(validate_unpacked_component_dir(&sym_dir, Component::Client).is_err());
+
+        let valid_server = temp_test_dir("valid_server");
+        fs::create_dir_all(valid_server.join("bin")).unwrap();
+        fs::write(valid_server.join("bin/codoMP_319.exe"), b"MZ").unwrap();
+        fs::write(valid_server.join("start-server.ps1"), b"ps1").unwrap();
+        assert!(validate_unpacked_component_dir(&valid_server, Component::Server).is_ok());
+
+        let _ = fs::remove_dir_all(&sym_dir);
+        let _ = fs::remove_dir_all(&valid_server);
     }
 }
