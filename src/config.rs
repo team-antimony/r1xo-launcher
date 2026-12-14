@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::paths::{sanitize_filename_stem, sanitize_ini_value};
 
@@ -202,6 +205,14 @@ impl R1IniConfig {
                 .sections
                 .entry(Self::SECTION.to_string())
                 .or_default();
+            for account_key in [
+                "launcher_account",
+                "launcher_account_from",
+                "account",
+                "account_from",
+            ] {
+                dst_section.remove(account_key);
+            }
             for (k, v) in src_section {
                 dst_section.insert(k.clone(), v.clone());
             }
@@ -256,6 +267,75 @@ impl R1IniConfig {
     }
     pub fn set_profile(&mut self, name: &str) {
         self.set("profile", name);
+    }
+
+    /// Stable account key (`launcher_account`, or legacy `account`) mapping this
+    /// launcher profile to its persistent backend `user_id` (`xuid`), stats, and classes.
+    pub fn launcher_account(&self) -> Option<&str> {
+        self.get("launcher_account")
+            .filter(|s| is_valid_account_key(s))
+            .or_else(|| self.get("account").filter(|s| is_valid_account_key(s)))
+    }
+
+    /// Optional pre-account player name (`launcher_account_from`, or legacy `account_from`)
+    /// adopted on first login with a newly minted `launcher_account` (`""` = adopt nothing).
+    pub fn launcher_account_from(&self) -> Option<&str> {
+        self.get("launcher_account_from")
+            .or_else(|| self.get("account_from"))
+    }
+
+    /// Ensures this profile carries a valid `launcher_account` key.
+    /// - When `adopt_current_name` is `true` (existing profile from before account keys),
+    ///   records `launcher_account_from = player_name` so existing `name:<player_name>`
+    ///   progress/classes are adopted seamlessly.
+    /// - When `adopt_current_name` is `false` (brand-new profile), sets
+    ///   `launcher_account_from = ""` so the new profile gets fresh independent classes.
+    /// Returns `true` if the INI was modified.
+    pub fn ensure_account(&mut self, adopt_current_name: bool) -> bool {
+        if let Some(existing) = self.launcher_account().map(str::to_owned) {
+            let mut changed = false;
+            if self.get("launcher_account") != Some(existing.as_str()) {
+                self.set("launcher_account", &existing);
+                changed = true;
+            }
+            if self.get("launcher_account_from").is_none() {
+                if let Some(from) = self.get("account_from").map(str::to_owned) {
+                    self.set("launcher_account_from", &from);
+                    changed = true;
+                }
+            }
+            if self.get("account").is_some() {
+                self.remove("account");
+                changed = true;
+            }
+            if self.get("account_from").is_some() {
+                self.remove("account_from");
+                changed = true;
+            }
+            return changed;
+        }
+
+        let adopt = if adopt_current_name {
+            self.player_name().to_string()
+        } else {
+            String::new()
+        };
+        let key = generate_account_key();
+        self.remove("account");
+        self.remove("account_from");
+        self.set("launcher_account", &key);
+        self.set("launcher_account_from", &adopt);
+        true
+    }
+
+    /// Mints a fresh independent `launcher_account` (adopting no existing name) when
+    /// creating a new profile cloned from another profile's settings.
+    pub fn reset_account_for_new_profile(&mut self) {
+        self.remove("launcher_account");
+        self.remove("launcher_account_from");
+        self.remove("account");
+        self.remove("account_from");
+        self.ensure_account(false);
     }
 
     pub fn player_name(&self) -> &str {
@@ -456,6 +536,54 @@ pub fn profile_ini_path(profiles_dir: &Path, name: &str) -> PathBuf {
     profiles_dir.join(format!("{stem}.ini"))
 }
 
+/// Validates an account key against `backend/local_auth/profiles.py` (`[A-Za-z0-9_.-]{1,64}`).
+pub fn is_valid_account_key(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn generate_account_key() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let mut entropy = [0u8; 16];
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn SystemFunction036(random_buffer: *mut u8, random_buffer_length: u32) -> u8;
+        }
+        // SAFETY: `entropy` is a valid writable 16-byte stack buffer.
+        unsafe {
+            let _ = SystemFunction036(entropy.as_mut_ptr(), entropy.len() as u32);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(mut f) = fs::File::open("/dev/urandom") {
+            let _ = io::Read::read_exact(&mut f, &mut entropy);
+        }
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = Sha256::new();
+    hasher.update(entropy);
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(16);
+    for b in &digest[..8] {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
 /// Delete a custom profile INI file. Refuses to delete `"default"`.
 pub fn delete_profile(profiles_dir: &Path, name: &str) -> io::Result<bool> {
     let stem = sanitize_profile_name(name);
@@ -610,5 +738,30 @@ foo=bar
         assert_eq!(sanitize_profile_name("CON"), "_CON");
         assert_eq!(sanitize_profile_name("  My Profile! "), "My_Profile");
         assert_eq!(sanitize_profile_name("../.."), "default");
+    }
+
+    #[test]
+    fn ensure_account_preserves_imported_key_and_isolates_new_profiles() {
+        let mut imported = R1IniConfig::parse(
+            "[r1xo]\nlauncher_account=31af3413829affb4\nlauncher_account_from=^:root\nplayer_name=^5root\nprofile=root\n",
+        );
+        assert!(!imported.ensure_account(true));
+        assert_eq!(imported.launcher_account(), Some("31af3413829affb4"));
+        assert_eq!(imported.launcher_account_from(), Some("^:root"));
+
+        // New profile cloned from imported gets its own distinct 16-hex account key and empty adopt_from.
+        let mut cloned = imported.clone();
+        cloned.set_profile("alt");
+        cloned.reset_account_for_new_profile();
+        let alt_key = cloned.launcher_account().expect("minted account").to_string();
+        assert_eq!(alt_key.len(), 16);
+        assert_ne!(alt_key, "31af3413829affb4");
+        assert_eq!(cloned.launcher_account_from(), Some(""));
+
+        // Pre-account profile adopts its current player_name once.
+        let mut legacy = R1IniConfig::parse("[r1xo]\nplayer_name=^1rootedplayer\n");
+        assert!(legacy.ensure_account(true));
+        assert_eq!(legacy.launcher_account().unwrap().len(), 16);
+        assert_eq!(legacy.launcher_account_from(), Some("^1rootedplayer"));
     }
 }

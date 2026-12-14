@@ -329,9 +329,14 @@ struct LauncherState {
 impl LauncherState {
     fn new(cli: CliArgs, paths: StagingPaths, proxy: EventLoopProxy<UserEvent>) -> Self {
         let prefs = LauncherPrefs::load_or_default(&paths.launcher_json);
-        let ini = R1IniConfig::load_or_default(&paths.ini_path);
+        let mut ini = R1IniConfig::load_or_default(&paths.ini_path);
         let profiles = list_profiles(&paths.profiles_dir);
         let active_profile = ini.profile().to_string();
+        if ini.ensure_account(true) {
+            let _ = ini.save(&paths.ini_path);
+            let _ = ini.save(&profile_ini_path(&paths.profiles_dir, &active_profile));
+            let _ = ini.sync_to_client_dir(&paths.client_dir);
+        }
 
         let mut registry = ThemeRegistry::new();
         let theme_errs = registry.load_dir(&paths.themes_dir);
@@ -491,6 +496,7 @@ impl LauncherState {
         self.ini.set_input_raw(self.input_raw);
         self.ini.set_input_gamepad(self.input_gamepad);
         self.ini.set_theme(&self.theme.id);
+        self.ini.ensure_account(true);
 
         if let Err(err) = self.ini.save(&self.paths.ini_path) {
             self.push_log(webview, format!("Failed to save r1xo.ini: {err}"));
@@ -534,9 +540,13 @@ impl LauncherState {
         self.save_ini_and_prefs(webview);
         let path = profile_ini_path(&self.paths.profiles_dir, &safe);
         let mut next = if path.exists() {
-            R1IniConfig::load_or_default(&path)
+            let mut loaded = R1IniConfig::load_or_default(&path);
+            loaded.ensure_account(true);
+            loaded
         } else {
-            self.ini.clone()
+            let mut cloned = self.ini.clone();
+            cloned.reset_account_for_new_profile();
+            cloned
         };
         next.set_profile(&safe);
         if let Err(err) = next.save(&self.paths.ini_path) {

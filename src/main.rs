@@ -114,6 +114,9 @@ fn apply_profile_and_sets(cli: &CliArgs, paths: &StagingPaths) -> Result<(), u8>
         let prof_path = profile_ini_path(&paths.profiles_dir, &safe_profile);
         if prof_path.exists() {
             ini = R1IniConfig::load_or_default(&prof_path);
+            ini.ensure_account(true);
+        } else {
+            ini.reset_account_for_new_profile();
         }
         ini.set_profile(&safe_profile);
         changed = true;
@@ -260,7 +263,7 @@ fn run_update_component(cli: &CliArgs, paths: &StagingPaths, comp: Component) ->
 }
 
 fn run_cli_client(cli: &CliArgs, paths: &StagingPaths) -> ExitCode {
-    let ini = R1IniConfig::load_or_default(&paths.ini_path);
+    let mut ini = R1IniConfig::load_or_default(&paths.ini_path);
     let registry = BuildRegistry::new();
     let game_dir = cli
         .effective_game_dir()
@@ -344,6 +347,10 @@ fn run_cli_client(cli: &CliArgs, paths: &StagingPaths) -> ExitCode {
         wait: !cli.no_wait,
     };
 
+    if ini.ensure_account(true) {
+        let _ = ini.save(&paths.ini_path);
+        let _ = ini.save(&profile_ini_path(&paths.profiles_dir, ini.profile()));
+    }
     let _ = ini.sync_to_client_dir(&paths.client_dir);
 
     match launch_client(&opts) {

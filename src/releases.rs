@@ -29,6 +29,7 @@ const PRESERVED_RELATIVE_PATHS: &[&str] = &[
     "custom_localization.txt",
     "client/custom_localization.txt",
     "profiles",
+    "backend/data",
     "backend/state",
     "backend/pki",
     "build/profiles319.sqlite3",
@@ -2400,10 +2401,12 @@ short_bad_hash  ignored.zip
         let unpack = root.join("unpack_client");
 
         fs::create_dir_all(target.join("profiles")).unwrap();
+        fs::create_dir_all(target.join("backend/data")).unwrap();
         fs::create_dir_all(target.join("backend/state")).unwrap();
         fs::create_dir_all(target.join("build")).unwrap();
         fs::write(target.join("r1xo.ini"), b"[r1xo]\nname=User\n").unwrap();
         fs::write(target.join("profiles/default.ini"), b"fov=90\n").unwrap();
+        fs::write(target.join("backend/data/profiles.sqlite3"), b"sqlite-data").unwrap();
         fs::write(target.join("backend/state/tokens.json"), b"{}").unwrap();
         fs::write(target.join("build/profiles319.sqlite3"), b"sqlite").unwrap();
         fs::write(target.join("old_bin.dll"), b"old").unwrap();
@@ -2422,6 +2425,7 @@ short_bad_hash  ignored.zip
             fs::read_to_string(target.join("profiles/default.ini")).unwrap(),
             "fov=90\n"
         );
+        assert!(target.join("backend/data/profiles.sqlite3").exists());
         assert!(target.join("backend/state/tokens.json").exists());
         assert!(target.join("build/profiles319.sqlite3").exists());
         assert!(target.join("new_bin.dll").exists());

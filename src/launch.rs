@@ -426,6 +426,34 @@ fn apply_steam_and_cef_env(cmd: &mut Command, steam: Option<&SteamEnv>, disable_
     }
 }
 
+fn resolve_backend_account_env(client_dir: &Path) -> Option<(String, String)> {
+    let mut candidates = vec![client_dir.join("r1xo.ini")];
+    if let Some(parent) = client_dir.parent() {
+        candidates.push(parent.join("r1xo.ini"));
+    }
+    for ini_path in candidates {
+        if ini_path.is_file() {
+            let ini = crate::config::R1IniConfig::load_or_default(&ini_path);
+            if let Some(account) = ini.launcher_account() {
+                let adopt = ini.launcher_account_from().unwrap_or("").to_string();
+                return Some((account.to_string(), adopt));
+            }
+        }
+    }
+    None
+}
+
+fn apply_account_env(cmd: &mut Command, client_dir: &Path) {
+    if let Some((account, adopt)) = resolve_backend_account_env(client_dir) {
+        cmd.env("R1MOD_ACCOUNT", account);
+        // Set even when empty: an empty string tells server.py not to adopt by current player_name.
+        cmd.env("R1MOD_ADOPT_NAME", adopt);
+    } else {
+        cmd.env_remove("R1MOD_ACCOUNT");
+        cmd.env_remove("R1MOD_ADOPT_NAME");
+    }
+}
+
 /// Starts the local Demonware backend (`backend/local_auth/server.py`) if
 /// present in `client_dir` and ports 8443/3075 are not already listening.
 pub fn ensure_local_backend(
@@ -552,6 +580,7 @@ pub fn ensure_local_backend_with_log(
     cmd.stdin(Stdio::null())
         .stdout(stdout_cfg)
         .stderr(stderr_cfg);
+    apply_account_env(&mut cmd, client_dir);
     apply_steam_and_cef_env(&mut cmd, steam, None);
     apply_no_window(&mut cmd);
 
@@ -1613,6 +1642,36 @@ mod tests {
 
         assert_eq!(custom_game_launcher_script(true), "start-server.ps1");
         assert_eq!(custom_game_launcher_script(false), "start-server.sh");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_account_env_forwards_launcher_account_and_adopt_name() {
+        let root = std::env::temp_dir().join(format!("r1xo-acc-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let client_dir = root.join("client");
+        fs::create_dir_all(&client_dir).unwrap();
+        fs::write(
+            client_dir.join("r1xo.ini"),
+            "[r1xo]\nlauncher_account=31af3413829affb4\nlauncher_account_from=^:root\nplayer_name=^5root\n",
+        )
+        .unwrap();
+
+        let mut cmd = Command::new("dummy");
+        apply_account_env(&mut cmd, &client_dir);
+        let envs: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(
+            envs.get("R1MOD_ACCOUNT").map(String::as_str),
+            Some("31af3413829affb4")
+        );
+        assert_eq!(
+            envs.get("R1MOD_ADOPT_NAME").map(String::as_str),
+            Some("^:root")
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
