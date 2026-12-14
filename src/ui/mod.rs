@@ -28,10 +28,12 @@ use crate::launch::{
 use crate::paths::{sanitize_user_path, StagingPaths};
 use crate::releases::{
     apply_launcher_self_update, discover_releases, download_verify_and_stage, evaluate_auto_update,
-    fetch_master_metadata, load_cached_master_metadata, load_installed_state, relaunch_current_exe,
-    verify_installed, Component, DiscoveryResult, DownloadProgress, InstalledComponent,
-    InstalledState, MasterMetadata, ReleaseChannel, ReleaseInfo, VerificationReport,
+    fetch_master_metadata, is_dev_build, load_cached_master_metadata, load_installed_state,
+    relaunch_current_exe, verify_installed, Component, DiscoveryResult, DownloadProgress,
+    InstalledComponent, InstalledState, MasterMetadata, ReleaseChannel, ReleaseInfo,
+    VerificationReport,
 };
+use crate::shortcuts::{create_shortcut, ShortcutTarget};
 use crate::theme::{Density, HexColor, ThemePack, ThemeRegistry};
 
 const EMBEDDED_HTML: &str = include_str!("../../assets/ui/index.html");
@@ -68,6 +70,26 @@ enum BgEvent {
         message: String,
         procs: RunningProcesses,
     },
+    ShortcutDone {
+        target: ShortcutTarget,
+        result: Result<PathBuf, String>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ShortcutTargetKey {
+    Desktop,
+    StartMenu,
+}
+
+impl From<ShortcutTargetKey> for ShortcutTarget {
+    fn from(k: ShortcutTargetKey) -> Self {
+        match k {
+            ShortcutTargetKey::Desktop => ShortcutTarget::Desktop,
+            ShortcutTargetKey::StartMenu => ShortcutTarget::StartMenu,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,6 +121,7 @@ enum InMsg {
     InstallRelease { component: ComponentKey },
     VerifyRelease { component: ComponentKey },
     ExportSupportLogs,
+    CreateShortcut { target: ShortcutTargetKey },
     ApplyTheme {
         id: String,
         accent_hex: Option<String>,
@@ -261,6 +284,7 @@ struct ComponentRelPayload {
     verify_ok: Option<bool>,
     verify_message: Option<String>,
     error: Option<String>,
+    disabled_reason: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -661,7 +685,7 @@ impl LauncherState {
         let staging_root = self.paths.root.clone();
         let auto_client = self.cli.effective_auto_update(self.prefs.auto_update_client);
         let auto_server = self.cli.effective_auto_update(self.prefs.auto_update_server);
-        let no_auto = self.cli.no_auto_update;
+        let no_auto = self.cli.no_auto_update || (is_dev_build() && !self.cli.auto_update);
 
         thread::spawn(move || {
             let discovery = discover_releases(manifest_url.as_deref(), channel);
@@ -699,6 +723,12 @@ impl LauncherState {
     }
 
     fn spawn_stage_component(&mut self, webview: &wry::WebView, comp: Component) {
+        if comp == Component::Launcher && is_dev_build() {
+            let msg = "Dev build: launcher auto-updater is disabled.".to_owned();
+            self.push_log(webview, msg.clone());
+            self.send_toast(webview, msg, "warn");
+            return;
+        }
         let release = match comp {
             Component::Launcher => self.discovery.launcher.clone(),
             Component::Client => self.discovery.client.clone(),
@@ -1368,6 +1398,18 @@ impl LauncherState {
                 self.export_support_logs(webview);
                 self.emit_state(webview);
             }
+            InMsg::CreateShortcut { target } => {
+                let target: ShortcutTarget = target.into();
+                self.push_log(webview, format!("Creating {} shortcut...", target.label()));
+                let proxy = self.proxy.clone();
+                thread::spawn(move || {
+                    let result = create_shortcut(target);
+                    let _ = proxy.send_event(UserEvent::Bg(BgEvent::ShortcutDone {
+                        target,
+                        result,
+                    }));
+                });
+            }
             InMsg::ApplyTheme {
                 id,
                 accent_hex,
@@ -1562,6 +1604,22 @@ impl LauncherState {
                 self.emit_state(webview);
                 false
             }
+            BgEvent::ShortcutDone { target, result } => {
+                match result {
+                    Ok(path) => {
+                        let msg = format!("Created {} shortcut: {}", target.label(), path.display());
+                        self.push_log(webview, msg.clone());
+                        self.send_toast(webview, format!("{} shortcut created", target.label()), "ok");
+                    }
+                    Err(err) => {
+                        let msg = format!("Failed to create {} shortcut: {err}", target.label());
+                        self.push_log(webview, msg.clone());
+                        self.send_toast(webview, msg, "err");
+                    }
+                }
+                self.emit_state(webview);
+                false
+            }
         }
     }
 }
@@ -1569,9 +1627,11 @@ impl LauncherState {
 fn launcher_rel(latest: Option<&ReleaseInfo>, error: Option<&str>) -> ComponentRelPayload {
     let installed_ver = env!("R1_VERSION");
     let installed_git = env!("R1_GIT");
-    let update_available = latest.is_some_and(|l| {
-        l.version != installed_ver && l.tag != installed_ver && l.version != installed_git
-    });
+    let dev = is_dev_build();
+    let update_available = !dev
+        && latest.is_some_and(|l| {
+            l.version != installed_ver && l.tag != installed_ver && l.version != installed_git
+        });
     ComponentRelPayload {
         installed_version: Some(installed_ver.to_owned()),
         latest_version: latest.map(|l| l.version.clone()),
@@ -1581,6 +1641,7 @@ fn launcher_rel(latest: Option<&ReleaseInfo>, error: Option<&str>) -> ComponentR
         verify_ok: None,
         verify_message: None,
         error: error.map(str::to_owned),
+        disabled_reason: dev.then(|| "Dev build: launcher auto-updater is disabled".to_owned()),
     }
 }
 
@@ -1604,6 +1665,7 @@ fn component_rel(
         verify_ok: verify.map(|v| v.ok),
         verify_message: verify.map(|v| v.message.clone()),
         error: error.map(str::to_owned),
+        disabled_reason: None,
     }
 }
 

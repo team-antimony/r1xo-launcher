@@ -2151,6 +2151,19 @@ pub fn verify_installed(staging_root: &Path, component: Component) -> Verificati
     }
 }
 
+/// Returns true when a build channel represents a local/development build
+/// rather than a tagged CI release (`R1_RELEASE=1` sets `R1_BUILD_CHANNEL=release`).
+pub fn is_dev_build_channel(channel: &str) -> bool {
+    !channel.trim().eq_ignore_ascii_case("release")
+}
+
+/// Returns true when this launcher binary was compiled as a dev build.
+/// Dev builds ignore launcher self-updates and background auto-updates so
+/// local work is never overwritten by older tagged releases.
+pub fn is_dev_build() -> bool {
+    is_dev_build_channel(env!("R1_BUILD_CHANNEL"))
+}
+
 /// Evaluates whether client/server should auto-update given user prefs and overrides.
 pub fn evaluate_auto_update(
     auto_update_client: bool,
@@ -2552,6 +2565,15 @@ short_bad_hash  ignored.zip
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_is_dev_build_channel() {
+        assert!(is_dev_build_channel("dev"));
+        assert!(is_dev_build_channel("ptb"));
+        assert!(is_dev_build_channel(""));
+        assert!(!is_dev_build_channel("release"));
+        assert!(!is_dev_build_channel("RELEASE"));
     }
 
     #[test]

@@ -18,8 +18,8 @@ use r1xo_launcher::launch::{
 use r1xo_launcher::paths::{sanitize_user_path, StagingPaths};
 use r1xo_launcher::releases::{
     apply_launcher_self_update, cleanup_stale_self_update_backup, discover_releases,
-    download_verify_and_stage, fetch_master_metadata, load_installed_state, Component,
-    ReleaseChannel,
+    download_verify_and_stage, fetch_master_metadata, is_dev_build, load_installed_state,
+    Component, ReleaseChannel,
 };
 use r1xo_launcher::ui;
 
@@ -217,6 +217,13 @@ fn run_update_component(cli: &CliArgs, paths: &StagingPaths, comp: Component) ->
         return ExitCode::from(1);
     };
     if comp == Component::Launcher {
+        if is_dev_build() {
+            println!(
+                "Dev build ({}): ignoring launcher auto-updater (build with R1_RELEASE=1 for release self-updates).",
+                env!("R1_VERSION")
+            );
+            return ExitCode::SUCCESS;
+        }
         return match apply_launcher_self_update(&paths.root, &rel, |prog| {
             eprintln!(
                 "{comp}: {:?} {} ({} bytes)",

@@ -231,6 +231,8 @@
   $("btn-install-server").addEventListener("click", () => post({ type: "install_release", component: "server" }));
   $("btn-verify-server").addEventListener("click", () => post({ type: "verify_release", component: "server" }));
   $("btn-export-logs").addEventListener("click", () => post({ type: "export_support_logs" }));
+  $("btn-shortcut-desktop").addEventListener("click", () => post({ type: "create_shortcut", target: "desktop" }));
+  $("btn-shortcut-start-menu").addEventListener("click", () => post({ type: "create_shortcut", target: "start_menu" }));
 
   // ---- Log Drawer ----
   $("btn-toggle-log").addEventListener("click", () => {
@@ -408,13 +410,22 @@
     }
 
     const labelEl = installBtn.querySelector(".btn-label");
-    const labelText = !rel.installed_version ? "Download" : rel.update_available ? "Update" : "Reinstall";
+    const labelText = rel.disabled_reason
+      ? "Dev Build"
+      : !rel.installed_version
+        ? "Download"
+        : rel.update_available
+          ? "Update"
+          : "Reinstall";
     if (labelEl) {
       labelEl.textContent = labelText;
     } else {
       installBtn.textContent = labelText;
     }
-    installBtn.disabled = busy || !rel.latest_version;
+    if (rel.disabled_reason) {
+      installBtn.title = rel.disabled_reason;
+    }
+    installBtn.disabled = busy || Boolean(rel.disabled_reason) || !rel.latest_version;
     if (verifyBtn) {
       verifyBtn.disabled = busy || !rel.installed_version;
     }
