@@ -516,33 +516,17 @@ pub fn ensure_local_backend_with_log(
         }
     }
 
-    let python = find_python(client_dir).ok_or_else(|| {
-        "Python interpreter not found for local_auth/server.py".to_string()
+    let runner = resolve_backend_runner(client_dir).ok_or_else(|| {
+        "No Python or uv runtime found for local_auth/server.py. Install uv (https://docs.astral.sh/uv/) or python3 with cryptography and try again.".to_string()
     })?;
 
     let backend_dir = client_dir.join("backend");
-    let is_bundled_python = python.starts_with(client_dir.join("python"));
-    let mut cmd = Command::new(&python);
-    cmd.current_dir(&backend_dir);
-    if is_bundled_python {
-        cmd.args(["-E", "-s"]);
-    }
-    cmd.args([
-        "-m",
-        "local_auth.server",
-        "--player",
-        player_name,
-        "--port",
-        "8443",
-        "--lobby-port",
-        "3075",
-        "--discovery-port",
-        "3074",
-        "--stun-port",
-        "8000",
-        "--game-server",
-        game_server,
-    ]);
+    let mut cmd = build_backend_command(&runner, &backend_dir, player_name, game_server);
+    logs.push(format!(
+        "starting local backend natively via {} ({})",
+        runner.label(),
+        runner.program().display()
+    ));
     // Wire on-demand custom-game launcher when a staged server/ sits beside or inside client_dir.
     let server_script = custom_game_launcher_script(cfg!(windows));
     let mut server_launcher_candidates = Vec::new();
@@ -584,9 +568,13 @@ pub fn ensure_local_backend_with_log(
     apply_steam_and_cef_env(&mut cmd, steam, None);
     apply_no_window(&mut cmd);
 
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to start local backend ({}): {e}", python.display()))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        format!(
+            "failed to start local backend via {} ({}): {e}",
+            runner.label(),
+            runner.program().display()
+        )
+    })?;
 
     if let Some(tx) = log_tx {
         tail_log_file_to_channel(
@@ -597,16 +585,31 @@ pub fn ensure_local_backend_with_log(
         );
     }
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // First-time `uv run --with cryptography` on Linux/Steam Deck may download
+    // `cryptography` (or a managed Python), so allow extra startup headroom.
+    let timeout_secs = match runner {
+        BackendRunner::Uv(_) => 60,
+        BackendRunner::BundledPython(_) | BackendRunner::SystemPython(_) => 10,
+    };
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     while Instant::now() < deadline {
         if tcp_port_open(8443) && tcp_port_open(3075) {
             logs.push("local backend ready on TCP 8443 & 3075".to_string());
             return Ok(Some(child));
         }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!(
+                "local backend ({}) exited early with {status}; check {}",
+                runner.label(),
+                log_file_path.display()
+            ));
+        }
         thread::sleep(Duration::from_millis(100));
     }
 
-    logs.push("warning: local backend did not open 8443/3075 within 10s".to_string());
+    logs.push(format!(
+        "warning: local backend did not open 8443/3075 within {timeout_secs}s"
+    ));
     Ok(Some(child))
 }
 
@@ -672,6 +675,36 @@ fn custom_game_launcher_script(is_windows: bool) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BackendRunner {
+    /// Bundled standalone Python (`python/python.exe` on Windows, `python/bin/python3` on Unix).
+    BundledPython(PathBuf),
+    /// Native host `uv` binary running `uv run --with cryptography python -m local_auth.server ...`.
+    /// Preferred on Linux/macOS (e.g. Steam Deck) where the staged client bundle only ships
+    /// Windows Python and system `python3` typically lacks `cryptography`.
+    Uv(PathBuf),
+    /// Fallback native host `python3` / `python`.
+    SystemPython(PathBuf),
+}
+
+impl BackendRunner {
+    fn program(&self) -> &Path {
+        match self {
+            BackendRunner::BundledPython(p)
+            | BackendRunner::Uv(p)
+            | BackendRunner::SystemPython(p) => p,
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            BackendRunner::BundledPython(_) => "bundled python",
+            BackendRunner::Uv(_) => "uv",
+            BackendRunner::SystemPython(_) => "system python",
+        }
+    }
+}
+
 fn find_bundled_python(client_dir: &Path, is_windows: bool) -> Option<PathBuf> {
     let bundled = if is_windows {
         client_dir.join("python").join("python.exe")
@@ -681,16 +714,98 @@ fn find_bundled_python(client_dir: &Path, is_windows: bool) -> Option<PathBuf> {
     bundled.is_file().then_some(bundled)
 }
 
-fn find_python(client_dir: &Path) -> Option<PathBuf> {
-    if let Some(bundled) = find_bundled_python(client_dir, cfg!(windows)) {
-        return Some(bundled);
+fn find_uv_in_common_dirs(home: Option<&Path>, is_windows: bool) -> Option<PathBuf> {
+    if is_windows {
+        return None;
     }
+    let mut candidates = Vec::new();
+    if let Some(h) = home {
+        candidates.push(h.join(".local").join("bin").join("uv"));
+        candidates.push(h.join(".cargo").join("bin").join("uv"));
+    }
+    candidates.push(PathBuf::from("/usr/local/bin/uv"));
+    candidates.push(PathBuf::from("/usr/bin/uv"));
+    candidates.push(PathBuf::from("/opt/homebrew/bin/uv"));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn find_uv_binary() -> Option<PathBuf> {
+    if let Some(found) = find_on_path("uv") {
+        return Some(found);
+    }
+    let home = env::var_os("HOME").map(PathBuf::from);
+    find_uv_in_common_dirs(home.as_deref(), cfg!(windows))
+}
+
+fn find_system_python() -> Option<PathBuf> {
     for name in ["python3", "python"] {
         if let Some(found) = find_on_path(name) {
             return Some(found);
         }
     }
     None
+}
+
+fn resolve_backend_runner_with(
+    client_dir: &Path,
+    is_windows: bool,
+    uv_bin: Option<PathBuf>,
+    sys_python: Option<PathBuf>,
+) -> Option<BackendRunner> {
+    if let Some(bundled) = find_bundled_python(client_dir, is_windows) {
+        return Some(BackendRunner::BundledPython(bundled));
+    }
+    if let Some(uv) = uv_bin {
+        return Some(BackendRunner::Uv(uv));
+    }
+    sys_python.map(BackendRunner::SystemPython)
+}
+
+fn resolve_backend_runner(client_dir: &Path) -> Option<BackendRunner> {
+    resolve_backend_runner_with(client_dir, cfg!(windows), find_uv_binary(), find_system_python())
+}
+
+fn build_backend_command(
+    runner: &BackendRunner,
+    backend_dir: &Path,
+    player_name: &str,
+    game_server: &str,
+) -> Command {
+    let mut cmd = Command::new(runner.program());
+    cmd.current_dir(backend_dir);
+    match runner {
+        BackendRunner::BundledPython(_) => {
+            cmd.args(["-E", "-s", "-m", "local_auth.server"]);
+        }
+        BackendRunner::Uv(_) => {
+            cmd.args([
+                "run",
+                "--with",
+                "cryptography",
+                "python",
+                "-m",
+                "local_auth.server",
+            ]);
+        }
+        BackendRunner::SystemPython(_) => {
+            cmd.args(["-m", "local_auth.server"]);
+        }
+    }
+    cmd.args([
+        "--player",
+        player_name,
+        "--port",
+        "8443",
+        "--lobby-port",
+        "3075",
+        "--discovery-port",
+        "3074",
+        "--stun-port",
+        "8000",
+        "--game-server",
+        game_server,
+    ]);
+    cmd
 }
 
 fn tcp_port_open(port: u16) -> bool {
@@ -1642,6 +1757,80 @@ mod tests {
 
         assert_eq!(custom_game_launcher_script(true), "start-server.ps1");
         assert_eq!(custom_game_launcher_script(false), "start-server.sh");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn linux_prefers_native_uv_over_system_python_and_never_uses_wine() {
+        let root = temp_test_dir("uv-runner");
+        let client_dir = root.join("client");
+        let py_dir = client_dir.join("python");
+        fs::create_dir_all(&py_dir).unwrap();
+        let win_py = py_dir.join("python.exe");
+        fs::write(&win_py, b"MZ").unwrap();
+
+        let fake_uv = root.join("uv");
+        let fake_sys_py = root.join("python3");
+
+        // Windows prefers bundled python.exe even when uv is present.
+        assert_eq!(
+            resolve_backend_runner_with(
+                &client_dir,
+                true,
+                Some(fake_uv.clone()),
+                Some(fake_sys_py.clone()),
+            ),
+            Some(BackendRunner::BundledPython(win_py))
+        );
+
+        // Linux skips Windows python.exe and picks native host `uv`.
+        let linux_runner = resolve_backend_runner_with(
+            &client_dir,
+            false,
+            Some(fake_uv.clone()),
+            Some(fake_sys_py.clone()),
+        )
+        .unwrap();
+        assert_eq!(linux_runner, BackendRunner::Uv(fake_uv.clone()));
+
+        let backend_dir = client_dir.join("backend");
+        let cmd = build_backend_command(&linux_runner, &backend_dir, "deckuser", "auto");
+        assert_eq!(cmd.get_program(), fake_uv.as_os_str());
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            &args[..6],
+            [
+                "run",
+                "--with",
+                "cryptography",
+                "python",
+                "-m",
+                "local_auth.server"
+            ]
+        );
+        assert!(args.contains(&"deckuser".to_string()));
+        assert!(!args.iter().any(|a| a.to_ascii_lowercase().contains("wine")));
+
+        // Falls back to system python3 when uv is unavailable.
+        assert_eq!(
+            resolve_backend_runner_with(&client_dir, false, None, Some(fake_sys_py.clone())),
+            Some(BackendRunner::SystemPython(fake_sys_py))
+        );
+
+        // Finds ~/.local/bin/uv and ~/.cargo/bin/uv on Unix when omitted from PATH.
+        let fake_home = root.join("home");
+        let local_uv = fake_home.join(".local").join("bin").join("uv");
+        fs::create_dir_all(local_uv.parent().unwrap()).unwrap();
+        fs::write(&local_uv, b"#!/bin/sh\n").unwrap();
+        assert_eq!(
+            find_uv_in_common_dirs(Some(&fake_home), false),
+            Some(local_uv)
+        );
+        assert_eq!(find_uv_in_common_dirs(Some(&fake_home), true), None);
 
         let _ = fs::remove_dir_all(&root);
     }
