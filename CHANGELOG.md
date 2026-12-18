@@ -2,6 +2,21 @@
 
 Versions follow SemVer 2.0.0 (`MAJOR.MINOR.PATCH`), tagged `vX.Y.Z`.
 
+## 0.8.0 - 2026-12-17
+
+- Fixed (Linux/macOS): Local backend now launches natively using bundled Python, host `uv`, or system Python instead of
+  falling back to Wine. (`src/launch.rs`)
+- Added (Shortcuts & dev safety): Added Desktop and Start Menu shortcut creation in Settings, and disabled automatic
+  self-updates on development builds (`R1_BUILD_CHANNEL != "release"`). (`src/shortcuts.rs`, `src/releases.rs`)
+- Fixed (Accounts & updates): Persisted `launcher_account` and `launcher_account_from` in `r1xo.ini`, forwarded
+  `R1MOD_ACCOUNT` / `R1MOD_ADOPT_NAME` to the local backend, and preserved `backend/data` across client updates.
+  (`src/config.rs`, `src/launch.rs`, `src/releases.rs`)
+- Fixed (Release staging): Excluded `*-symbols.zip`, `*-debug.zip`, and `*-pdb.zip` archives from release asset
+  selection, validated unpacked component directories before atomic swap, and migrated shipped English localization to
+  `r1xo-english.txt` (retiring stale `r1_english*.txt` while preserving `custom_localization.txt`). (`src/releases.rs`)
+- Changed (Documentation & packaging): Updated `NOTICE.md` with a pre-release disclaimer and bundled `README.md` and
+  `CHANGELOG.md` inside release archives. (`NOTICE.md`, `.github/workflows/release.yml`)
+
 ## 0.7.4 - 2026-12-13
 
 - Updated atomic client staging (`preserve_user_state`) so newly shipped `r1_english_319.txt` / `r1_english.txt`
