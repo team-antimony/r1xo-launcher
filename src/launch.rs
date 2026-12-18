@@ -547,6 +547,13 @@ pub fn ensure_local_backend_with_log(
     if let Some(parent) = log_file_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
+    // One previous session is kept as backend.log.old; without this the file grew
+    // across every launch and ended up in the support-log zip forever.
+    if fs::metadata(log_file_path).map(|m| m.len() > 0).unwrap_or(false) {
+        let mut old = log_file_path.as_os_str().to_os_string();
+        old.push(".old");
+        let _ = fs::rename(log_file_path, PathBuf::from(old));
+    }
     let initial_offset = fs::metadata(log_file_path).map(|m| m.len()).unwrap_or(0);
     // Redirect stdout/stderr directly to backend.log (not an in-process pipe) so an
     // orphaned backend never stalls or hits BrokenPipeError after the launcher exits.
@@ -638,18 +645,61 @@ fn tail_log_file_to_channel(
         }
         let mut reader = BufReader::new(file);
         let mut line = String::new();
-        while let Ok(n) = reader.read_line(&mut line) {
-            if n == 0 {
+        loop {
+            line.clear();
+            let n = match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            // A line still being written has no newline yet: leave it for the next poll
+            // instead of emitting half a line and then the other half as a second entry.
+            if !line.ends_with('\n') {
                 break;
             }
             offset += n as u64;
             let trimmed = line.trim_end();
-            if !trimmed.is_empty() && log_tx.send(format!("{prefix}{trimmed}")).is_err() {
+            if !trimmed.is_empty()
+                && log_tx
+                    .send(format_backend_log_line(trimmed, prefix))
+                    .is_err()
+            {
                 return;
             }
-            line.clear();
         }
     });
+}
+
+/// Backend events already carry `[HH:MM:SS.mmm] [LEVEL] [backend]`; prefixing them
+/// again broke the launcher drawer's structured-line parser and showed the tag twice.
+/// Raw output (startup errors, tracebacks) still gets the prefix.
+fn format_backend_log_line(line: &str, prefix: &str) -> String {
+    if is_structured_log_line(line) {
+        line.to_string()
+    } else {
+        format!("{prefix}{line}")
+    }
+}
+
+fn is_structured_log_line(line: &str) -> bool {
+    let b = line.as_bytes();
+    b.len() >= 23
+        && b[0] == b'['
+        && b[1].is_ascii_digit()
+        && b[2].is_ascii_digit()
+        && b[3] == b':'
+        && b[4].is_ascii_digit()
+        && b[5].is_ascii_digit()
+        && b[6] == b':'
+        && b[7].is_ascii_digit()
+        && b[8].is_ascii_digit()
+        && b[9] == b'.'
+        && b[10].is_ascii_digit()
+        && b[11].is_ascii_digit()
+        && b[12].is_ascii_digit()
+        && b[13] == b']'
+        && b[14] == b' '
+        && b[15] == b'['
+        && b[21] == b']'
 }
 
 /// Applies `CREATE_NO_WINDOW` (`0x0800_0000`) on Windows so helper processes
@@ -1863,5 +1913,24 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn structured_backend_lines_are_not_duplicated_and_raw_lines_are_prefixed() {
+        let structured = "[12:34:56.789] [WARN ] [backend] auth_rejected reason=\"bad request\"";
+        assert_eq!(format_backend_log_line(structured, "[backend] "), structured);
+        assert_eq!(
+            format_backend_log_line("Traceback (most recent call last):", "[backend] "),
+            "[backend] Traceback (most recent call last):"
+        );
+        // not a structured line: a leading tag alone, or a malformed timestamp
+        assert_eq!(
+            format_backend_log_line("[backend] already tagged", "[backend] "),
+            "[backend] [backend] already tagged"
+        );
+        assert_eq!(
+            format_backend_log_line("[12:34:56] [INFO ] [backend] short", "[backend] "),
+            "[backend] [12:34:56] [INFO ] [backend] short"
+        );
     }
 }
