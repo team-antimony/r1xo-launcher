@@ -1933,4 +1933,35 @@ mod tests {
             "[backend] [12:34:56] [INFO ] [backend] short"
         );
     }
+
+    #[test]
+    fn tail_thread_waits_for_complete_lines_and_formats_each_surface() {
+        use std::io::Write as _;
+        let root = temp_test_dir("tail");
+        let path = root.join("backend.log");
+        let structured = "[09:08:07.006] [WARN ] [backend] auth_rejected reason=\"bad request\"";
+        // First write ends with one structured line plus the start of a raw line.
+        fs::write(&path, format!("{structured}\nTraceback (most recent")).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        tail_log_file_to_channel(path.clone(), 0, "[backend] ", tx);
+
+        let first = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("structured line");
+        assert_eq!(first, structured);
+        // The partial line has no newline yet and must not be emitted as a line.
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(80)).is_err());
+
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(b" call last):\n").unwrap();
+        f.flush().unwrap();
+
+        let second = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("completed raw line");
+        assert_eq!(second, "[backend] Traceback (most recent call last):");
+        drop(rx);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

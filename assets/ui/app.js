@@ -245,25 +245,12 @@
     }
   });
 
-  function classifyStatusLevel(text) {
-    const lower = String(text || "").toLowerCase();
-    if (/\b(failed|error|cannot|refusing|fatal|traceback|access is denied|mismatch|invalid)\b/.test(lower)) {
-      return "error";
-    }
-    if (/\b(warn|warning|not found|timed out|skipped|unavailable|offline)\b/.test(lower) || /\bno\b.+\bavailable\b/.test(lower)) {
-      return "warn";
-    }
-    if (/\b(verified|exported|started|switched|found|installed|ready|stopped)\b/.test(lower)) {
-      return "ok";
-    }
-    return "info";
-  }
+  const classifyStatusLevel = R1LogFormat.classifyStatusLevel;
 
   function appendLogLine(line) {
     const box = $("log-output");
     const row = document.createElement("div");
     row.className = "log-line";
-    const s = String(line ?? "");
 
     const span = (cls, text) => {
       const el = document.createElement("span");
@@ -272,22 +259,15 @@
       return el;
     };
 
-    // Structured client-style line: [HH:MM:SS.mmm] [LEVEL] [tag] body
-    const m = /^(\[\d{2}:\d{2}:\d{2}\.\d{3}\])\s+(\[[A-Z ]{5}\])(?:\s+(\[[^\]]{1,20}\]))?(.*)$/.exec(s);
-    if (m) {
-      const lvl = m[2].slice(1, 6).trim().toLowerCase() || "raw";
-      row.appendChild(span("log-ts", m[1] + " "));
-      row.appendChild(span(`log-lvl log-lvl-${lvl}`, m[2]));
-      if (m[3]) row.appendChild(span("log-tag", " " + m[3]));
-      row.appendChild(span(`log-msg log-msg-${lvl}`, m[4] || ""));
+    const parsed = R1LogFormat.parseLogLine(line);
+    if (parsed.structured) {
+      row.appendChild(span("log-ts", parsed.ts + " "));
+      row.appendChild(span(`log-lvl log-lvl-${parsed.levelName}`, parsed.level));
+      if (parsed.tag) row.appendChild(span("log-tag", " " + parsed.tag));
+      row.appendChild(span(`log-msg log-msg-${parsed.levelName}`, parsed.body));
     } else {
-      // Launcher / [backend] / [server] lines
-      const pm = /^(\[(?:backend|server|r1xo)\])\s*(.*)$/i.exec(s);
-      const body = pm ? pm[2] : s;
-      const kind = classifyStatusLevel(body);
-
-      if (pm) row.appendChild(span("log-tag", pm[1] + " "));
-      row.appendChild(span(`log-msg log-msg-${kind}`, body));
+      if (parsed.prefix) row.appendChild(span("log-tag", parsed.prefix + " "));
+      row.appendChild(span(`log-msg log-msg-${parsed.levelName}`, parsed.body));
     }
 
     box.appendChild(row);
