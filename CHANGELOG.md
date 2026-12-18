@@ -2,6 +2,18 @@
 
 Versions follow SemVer 2.0.0 (`MAJOR.MINOR.PATCH`), tagged `vX.Y.Z`.
 
+## Unreleased
+
+- Fixed (Logs): Local `backend.log` rotates to `backend.log.old` on each launch instead of growing forever; backend
+  events already carrying their timestamp, level and `[backend]` tag are shown once in the activity log with level
+  colours instead of being double-prefixed, and support log exports include `backend.log.old` plus the backend's
+  `local-auth.jsonl` and `.1` files. Built and unit-tested, not yet checked in the launcher window.
+  (`src/launch.rs`, `src/ui/mod.rs`)
+- Changed (Logs): The drawer's structured/raw line parser lives in `assets/ui/log_format.js` with a Node test, and
+  the backend-log tail thread has an end-to-end Rust test for partial lines, structured passthrough and raw prefixing;
+  both are exercised by `tools/logging_rig.py`.
+  (`assets/ui/log_format.js`, `assets/ui/app.js`, `assets/ui/index.html`, `tests/log_format.test.cjs`)
+
 ## 0.8.0 - 2026-12-17
 
 - Fixed (Linux/macOS): Local backend now launches natively using bundled Python, host `uv`, or system Python instead of

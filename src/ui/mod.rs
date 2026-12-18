@@ -816,6 +816,29 @@ impl LauncherState {
                 }
             }
 
+            // Previous backend session (rotated by launch.rs at startup)
+            for candidate in [
+                self.paths.logs_dir.join("backend.log.old"),
+                self.paths.client_dir.join("backend").join("backend.log.old"),
+            ] {
+                if let Ok(bytes) = std::fs::read(&candidate) {
+                    zip.start_file("backend.log.old", opts).map_err(|e| e.to_string())?;
+                    zip.write_all(&bytes).map_err(|e| e.to_string())?;
+                    count += 1;
+                    break;
+                }
+            }
+
+            // 3a. Backend structured event log (JSONL) and its rotated previous file
+            for fname in ["local-auth.jsonl", "local-auth.jsonl.1"] {
+                let candidate = self.paths.client_dir.join("backend").join("logs").join(fname);
+                if let Ok(bytes) = std::fs::read(&candidate) {
+                    zip.start_file(fname, opts).map_err(|e| e.to_string())?;
+                    zip.write_all(&bytes).map_err(|e| e.to_string())?;
+                    count += 1;
+                }
+            }
+
             // 3b. Client session logs (r1xo.log, rotated previous session, proxy/iips logs)
             for fname in [
                 "r1xo.log",
