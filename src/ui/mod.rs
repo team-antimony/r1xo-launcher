@@ -38,6 +38,7 @@ use crate::theme::{Density, HexColor, ThemePack, ThemeRegistry};
 
 const EMBEDDED_HTML: &str = include_str!("../../assets/ui/index.html");
 const EMBEDDED_CSS: &str = include_str!("../../assets/ui/style.css");
+const EMBEDDED_LOG_FORMAT_JS: &str = include_str!("../../assets/ui/log_format.js");
 const EMBEDDED_JS: &str = include_str!("../../assets/ui/app.js");
 const EMBEDDED_ICON_PNG: &[u8] = include_bytes!("../../assets/icon/r1xo-icon.png");
 
@@ -1802,6 +1803,7 @@ fn non_empty(s: &str) -> Option<String> {
 
 fn build_embedded_html() -> String {
     let style_tag = format!("<style>\n{EMBEDDED_CSS}\n</style>");
+    let log_format_tag = format!("<script>\n{EMBEDDED_LOG_FORMAT_JS}\n</script>");
     let script_tag = format!("<script>\n{EMBEDDED_JS}\n</script>");
 
     let with_css = if EMBEDDED_HTML.contains("<link rel=\"stylesheet\" href=\"style.css\">") {
@@ -1818,12 +1820,26 @@ fn build_embedded_html() -> String {
         format!("{style_tag}\n{EMBEDDED_HTML}")
     };
 
-    if with_css.contains("<script src=\"app.js\"></script>") {
-        with_css.replacen("<script src=\"app.js\"></script>", &script_tag, 1)
-    } else if with_css.contains("</body>") {
-        with_css.replacen("</body>", &format!("{script_tag}\n</body>"), 1)
+    // wry's with_html page has no file base: every referenced script must be inlined.
+    let with_log_format = if with_css.contains("<script src=\"log_format.js\"></script>") {
+        with_css.replacen("<script src=\"log_format.js\"></script>", &log_format_tag, 1)
     } else {
-        format!("{with_css}\n{script_tag}")
+        // Older/alternate HTML: keep the parser ahead of app.js.
+        if with_css.contains("<script src=\"app.js\"></script>") {
+            with_css.replacen("<script src=\"app.js\"></script>", &format!("{log_format_tag}\n<script src=\"app.js\"></script>"), 1)
+        } else if with_css.contains("</body>") {
+            with_css.replacen("</body>", &format!("{log_format_tag}\n</body>"), 1)
+        } else {
+            format!("{log_format_tag}\n{with_css}")
+        }
+    };
+
+    if with_log_format.contains("<script src=\"app.js\"></script>") {
+        with_log_format.replacen("<script src=\"app.js\"></script>", &script_tag, 1)
+    } else if with_log_format.contains("</body>") {
+        with_log_format.replacen("</body>", &format!("{script_tag}\n</body>"), 1)
+    } else {
+        format!("{with_log_format}\n{script_tag}")
     }
 }
 
@@ -1993,4 +2009,23 @@ pub fn run_gui(cli: CliArgs, paths: StagingPaths) -> Result<(), String> {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_html_inlines_log_format_before_app() {
+        let html = build_embedded_html();
+        assert!(!html.contains("src=\"log_format.js\""), "log_format.js left external");
+        assert!(!html.contains("src=\"app.js\""), "app.js left external");
+        let parser = html
+            .find("root.R1LogFormat = api")
+            .expect("log_format parser missing from embedded HTML");
+        let app = html
+            .find("function appendLogLine")
+            .expect("app.js missing from embedded HTML");
+        assert!(parser < app, "log_format parser must load before app.js");
+    }
 }

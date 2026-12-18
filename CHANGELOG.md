@@ -13,6 +13,10 @@ Versions follow SemVer 2.0.0 (`MAJOR.MINOR.PATCH`), tagged `vX.Y.Z`.
   the backend-log tail thread has an end-to-end Rust test for partial lines, structured passthrough and raw prefixing;
   both are exercised by `tools/logging_rig.py`.
   (`assets/ui/log_format.js`, `assets/ui/app.js`, `assets/ui/index.html`, `tests/log_format.test.cjs`)
+- Fixed (UI): `log_format.js` is now inlined into the embedded HTML ahead of `app.js`, matching the launcher's
+  `with_html` page (which has no file base URL). Leaving it external broke `R1LogFormat` initialization and the
+  activity-log level colours. Covered by `embedded_html_inlines_log_format_before_app`.
+  (`src/ui/mod.rs`)
 
 ## 0.8.0 - 2026-12-17
 
