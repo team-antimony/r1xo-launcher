@@ -1962,13 +1962,37 @@ pub fn run_gui(cli: CliArgs, paths: StagingPaths) -> Result<(), String> {
     let mut web_context = WebContext::new(Some(webview_data_dir));
 
     let ipc_proxy = state.proxy.clone();
-    let webview = WebViewBuilder::with_web_context(&mut web_context)
+    let webview_builder = WebViewBuilder::with_web_context(&mut web_context)
         .with_html(build_embedded_html())
         .with_background_color((bg[0], bg[1], bg[2], 255))
         .with_devtools(cfg!(debug_assertions))
         .with_ipc_handler(move |req| {
             let _ = ipc_proxy.send_event(UserEvent::Ipc(req.body().to_string()));
-        })
+        });
+
+    // On Unix, WebViewBuilder::build only accepts an Xlib RawWindowHandle and fails on
+    // Wayland sessions with "the window handle kind is not supported". Building through
+    // WebKitGTK's GTK container path works on both Wayland and X11/XWayland.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    let webview = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+
+        let vbox = window.default_vbox().ok_or_else(|| {
+            "failed to create WebView: window has no default GTK container".to_string()
+        })?;
+        webview_builder
+            .build_gtk(vbox)
+            .map_err(|e| format!("failed to create WebView: {e}"))?
+    };
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let webview = webview_builder
         .build(&window)
         .map_err(|e| format!("failed to create WebView: {e}"))?;
 
