@@ -16,6 +16,10 @@ pub const DISCORD_APP_ID: &str = "1572453547285676072";
 pub const DISCORD_PUBLIC_KEY: &str =
     "f1d7e026eef8bf8b91d5e9f23440816bc08976c2f81da57c674a4e41056427e5";
 
+/// Default Steam app id: Call of Duty: Modern Warfare 3 Dedicated Server (free in every Steam library,
+/// commonly used as a base app id for mods). Override with `steam_app_id=` (480 = Spacewar dev only).
+pub const DEFAULT_STEAM_APP_ID: &str = "42750";
+
 /// Engine-enforced max visible characters for `player_name`
 /// (`MAX_NAME_LENGTH = 16` including NUL in `r1xo-server/src/q_shared.h`).
 pub const MAX_PLAYER_NAME_LEN: usize = 15;
@@ -121,6 +125,7 @@ impl Default for R1IniConfig {
         cfg.set("game_skip_intro", "0");
         cfg.set("launcher_close", "0");
         cfg.set("discord_app_id", DISCORD_APP_ID);
+        cfg.set("steam_app_id", DEFAULT_STEAM_APP_ID);
         cfg.set("master", "master.imaginary.network:20810");
         cfg
     }
@@ -424,7 +429,10 @@ impl R1IniConfig {
     }
 
     pub fn steam_app_id(&self) -> &str {
-        self.get("steam_app_id").unwrap_or("")
+        match self.get("steam_app_id") {
+            Some(value) if !value.trim().is_empty() => value,
+            _ => DEFAULT_STEAM_APP_ID,
+        }
     }
     pub fn set_steam_app_id(&mut self, val: &str) {
         self.set("steam_app_id", val);
@@ -645,6 +653,7 @@ foo=bar
     fn steam_discord_and_player_toggles_roundtrip() {
         let mut cfg = R1IniConfig::default();
         assert_eq!(cfg.steam(), "auto");
+        assert_eq!(cfg.steam_app_id(), "42750");
         assert!(cfg.steam_tcls());
         assert!(!cfg.discord());
         assert!(cfg.discord_invite());
@@ -669,6 +678,7 @@ foo=bar
         let reparsed = R1IniConfig::parse(&cfg.to_ini_string());
         assert_eq!(reparsed.steam(), "1");
         assert_eq!(reparsed.steam_app_id(), "480");
+        assert_eq!(R1IniConfig::parse("steam_app_id=\n").steam_app_id(), "42750");
         assert!(!reparsed.steam_tcls());
         assert!(reparsed.discord());
         assert_eq!(reparsed.discord_app_id(), "1572453547285676072");
