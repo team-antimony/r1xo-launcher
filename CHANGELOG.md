@@ -2,8 +2,12 @@
 
 Versions follow SemVer 2.0.0 (`MAJOR.MINOR.PATCH`), tagged `vX.Y.Z`.
 
-## Unreleased
+## 0.8.1 - 2026-12-18
 
+- Fixed (Linux): The launcher GUI now opens on Wayland sessions (including Steam Deck Desktop Mode) instead of exiting
+  with `failed to create WebView: the window handle kind is not supported`. The WebKitGTK view is embedded into tao's
+  GTK container with `build_gtk`, so both Wayland and X11/XWayland work and `GDK_BACKEND=x11` is no longer needed.
+  Built and unit-tested; not yet run on a Wayland desktop. (`src/ui/mod.rs`)
 - Changed (Steam): `steam_app_id` now defaults to `42750` (Call of Duty: Modern Warfare 3 Dedicated Server, free in
   every Steam library) instead of being empty; an empty saved value also resolves to `42750`, while `steam=0`
   remains the off switch. The Steam App ID field placeholder shows the new default. Unit-tested.
