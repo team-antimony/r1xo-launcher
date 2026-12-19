@@ -4,6 +4,11 @@ Versions follow SemVer 2.0.0 (`MAJOR.MINOR.PATCH`), tagged `vX.Y.Z`.
 
 ## Unreleased
 
+- Changed (Steam): `steam_app_id` now defaults to `42750` (Call of Duty: Modern Warfare 3 Dedicated Server, free in
+  every Steam library) instead of being empty; an empty saved value also resolves to `42750`, while `steam=0`
+  remains the off switch. The Steam App ID field placeholder shows the new default. Unit-tested.
+  (`src/config.rs`, `src/launch.rs`, `assets/ui/index.html`)
+
 - Fixed (Logs): Local `backend.log` rotates to `backend.log.old` on each launch instead of growing forever; backend
   events already carrying their timestamp, level and `[backend]` tag are shown once in the activity log with level
   colours instead of being double-prefixed, and support log exports include `backend.log.old` plus the backend's

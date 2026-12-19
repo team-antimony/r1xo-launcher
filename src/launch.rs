@@ -356,11 +356,12 @@ pub fn resolve_steam_env(
 ) -> SteamEnv {
     let m = mode.trim().to_ascii_lowercase();
     let app = app_id.trim();
-    let app_opt = if app.is_empty() {
-        None
+    let app = if app.is_empty() {
+        crate::config::DEFAULT_STEAM_APP_ID
     } else {
-        Some(app.to_string())
+        app
     };
+    let app_opt = Some(app.to_string());
 
     if matches!(m.as_str(), "0" | "off" | "false") {
         return SteamEnv {
@@ -1745,15 +1746,20 @@ mod tests {
         let client_dir = root.join("client");
         fs::create_dir_all(&client_dir).unwrap();
 
-        // auto without app_id or dll -> off
+        // auto without dll -> off, but the default MW3 dedicated server app id is still resolved
         let off = resolve_steam_env("auto", "", "", None, &client_dir);
         assert!(!off.enabled);
-        assert_eq!(off.app_id, None);
+        assert_eq!(off.app_id.as_deref(), Some("42750"));
         assert_eq!(off.sdk_dir, None);
 
-        // auto with app_id + steam_api64.dll in client_dir -> on
+        // auto with steam_api64.dll in client_dir -> on, defaulting to 42750
         let dll = client_dir.join("steam_api64.dll");
         fs::write(&dll, b"stub").unwrap();
+        let auto_default = resolve_steam_env("auto", "", "", None, &client_dir);
+        assert!(auto_default.enabled);
+        assert_eq!(auto_default.app_id.as_deref(), Some("42750"));
+
+        // explicit app id still wins
         let auto_on = resolve_steam_env("auto", "480", "", None, &client_dir);
         assert!(auto_on.enabled);
         assert_eq!(auto_on.app_id.as_deref(), Some("480"));
