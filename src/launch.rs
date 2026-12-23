@@ -8,16 +8,25 @@
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
+use crate::config::WinePrefs;
 use crate::detect::constant_time_eq;
+use crate::process::{
+    self, backend_health, clear_tracked_backend, configure_backend_process_group,
+    is_running_under_wine, kill_processes_by_name, list_processes, posix_to_wine_path,
+    process_matches_any, register_backend, register_client_pid, register_server_pid,
+    stop_local_backend_in, tcp_port_open, udp_port_available, wine_version, BACKEND_AUTH_PORT,
+    BACKEND_CONTROL_PORT, BACKEND_DISCOVERY_PORT, BACKEND_LOBBY_PORT, BACKEND_STUN_PORT,
+};
+use crate::runners::{self, ResolvedRunner};
 
 /// Video launch dvars translated to `+set r_mode` / `r_displayMode` / `r_displayRefresh`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -44,6 +53,9 @@ pub struct ClientLaunchOptions {
     pub extra_args: Vec<String>,
     pub wine_bin: Option<PathBuf>,
     pub wine_prefix: Option<PathBuf>,
+    pub wine_prefs: WinePrefs,
+    pub runners_dir: Option<PathBuf>,
+    pub default_prefix_dir: Option<PathBuf>,
     pub wait: bool,
     pub steam: String,
     pub steam_app_id: String,
@@ -61,6 +73,9 @@ pub struct ServerLaunchOptions {
     pub extra_args: Vec<String>,
     pub wine_bin: Option<PathBuf>,
     pub wine_prefix: Option<PathBuf>,
+    pub wine_prefs: WinePrefs,
+    pub runners_dir: Option<PathBuf>,
+    pub default_prefix_dir: Option<PathBuf>,
     pub wait: bool,
 }
 
@@ -223,13 +238,65 @@ fn ensure_cacert_319(
     Ok(())
 }
 
+fn pem_block_has_local_ca(block: &[u8]) -> bool {
+    let Some(nl) = block.iter().position(|&b| b == b'\n') else {
+        return false;
+    };
+    let mut der = Vec::with_capacity(2048);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for &c in &block[nl + 1..] {
+        if c == b'-' {
+            break;
+        }
+        let v: Option<u32> = match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        };
+        if let Some(val) = v {
+            acc = (acc << 6) | val;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                der.push(((acc >> bits) & 0xff) as u8);
+            }
+        }
+    }
+    der.windows(b"codol-local-ca".len())
+        .any(|w| w == b"codol-local-ca")
+}
+
 fn strip_local_ca_tail(buf: &[u8]) -> &[u8] {
     const MARKER: &[u8] = b"# codol-local-ca";
-    if let Some(pos) = buf.windows(MARKER.len()).position(|w| w == MARKER) {
+    const BEGIN_CERT: &[u8] = b"-----BEGIN CERTIFICATE-----";
+
+    let mut slice = if let Some(pos) = buf.windows(MARKER.len()).position(|w| w == MARKER) {
         &buf[..pos]
     } else {
         buf
+    };
+
+    while slice.len() >= BEGIN_CERT.len() {
+        let Some(pos) = slice
+            .windows(BEGIN_CERT.len())
+            .rposition(|w| w == BEGIN_CERT)
+        else {
+            break;
+        };
+        if !pem_block_has_local_ca(&slice[pos..]) {
+            break;
+        }
+        let mut end = pos;
+        while end > 0 && matches!(slice[end - 1], b'\r' | b'\n' | b' ') {
+            end -= 1;
+        }
+        slice = &slice[..end];
     }
+    slice
 }
 
 /// Installs `guard_src` as `<dir>/<dst_name>` with `.orig` backup and `.sha256` verification.
@@ -405,6 +472,15 @@ pub fn resolve_steam_env(
 }
 
 fn apply_steam_and_cef_env(cmd: &mut Command, steam: Option<&SteamEnv>, disable_cef: Option<bool>) {
+    apply_steam_and_cef_env_ext(cmd, steam, disable_cef, false);
+}
+
+fn apply_steam_and_cef_env_ext(
+    cmd: &mut Command,
+    steam: Option<&SteamEnv>,
+    disable_cef: Option<bool>,
+    map_paths_for_wine: bool,
+) {
     if let Some(st) = steam {
         cmd.env("R1MOD_STEAM", if st.enabled { "1" } else { "0" });
         if let Some(app_id) = &st.app_id {
@@ -413,7 +489,12 @@ fn apply_steam_and_cef_env(cmd: &mut Command, steam: Option<&SteamEnv>, disable_
             cmd.env_remove("R1MOD_STEAM_APPID");
         }
         if let Some(sdk_dir) = &st.sdk_dir {
-            cmd.env("R1MOD_STEAM_SDK_DIR", sdk_dir);
+            let val = if map_paths_for_wine && !cfg!(target_os = "windows") {
+                posix_to_wine_path(Path::new(sdk_dir))
+            } else {
+                sdk_dir.clone()
+            };
+            cmd.env("R1MOD_STEAM_SDK_DIR", val);
         } else {
             cmd.env_remove("R1MOD_STEAM_SDK_DIR");
         }
@@ -498,31 +579,47 @@ pub fn ensure_local_backend_with_log(
         return Ok(None);
     }
 
-    if tcp_port_open(8443) || tcp_port_open(3075) {
-        if let Some(pid) = stop_local_backend() {
+    if tcp_port_open(BACKEND_AUTH_PORT)
+        || tcp_port_open(BACKEND_LOBBY_PORT)
+        || tcp_port_open(BACKEND_CONTROL_PORT)
+    {
+        if let Some(pid) = stop_local_backend_in(Some(client_dir)) {
             logs.push(format!(
                 "stopped stale local backend (PID {pid}); restarting for {player_name}"
             ));
         }
     }
 
-    // Fail fast with an actionable message if another process holds one of the backend's TCP ports.
-    for port in [8443u16, 3075, 8000] {
+    // Fail fast with an actionable message if another process holds one of the backend's TCP/UDP ports.
+    for port in [
+        BACKEND_AUTH_PORT,
+        BACKEND_LOBBY_PORT,
+        BACKEND_STUN_PORT,
+        BACKEND_CONTROL_PORT,
+    ] {
         if tcp_port_open(port) {
-            let holder = describe_port_holder(port)
+            let holder = process::describe_port_holder(port, Some(client_dir))
                 .unwrap_or_else(|| "another process".to_string());
             return Err(format!(
-                "Port {port} is already in use by {holder}. Close that application (or stop any stale r1xo backend) and try again."
+                "TCP port {port} is already in use by {holder}. Close that application (or stop any stale r1xo backend) and try again."
+            ));
+        }
+    }
+    for udp_port in [BACKEND_DISCOVERY_PORT, BACKEND_STUN_PORT] {
+        if !udp_port_available(udp_port) {
+            return Err(format!(
+                "UDP port {udp_port} is already in use by another process (required for CoDOL address discovery/STUN). Close that application and try again."
             ));
         }
     }
 
     let runner = resolve_backend_runner(client_dir).ok_or_else(|| {
-        "No Python or uv runtime found for local_auth/server.py. Install uv (https://docs.astral.sh/uv/) or python3 with cryptography and try again.".to_string()
+        "No usable Python or uv runtime found for local_auth/server.py (needs sqlite3, ssl, and cryptography). Install uv (https://docs.astral.sh/uv/) or python3 with python-cryptography and try again.".to_string()
     })?;
 
     let backend_dir = client_dir.join("backend");
     let mut cmd = build_backend_command(&runner, &backend_dir, player_name, game_server);
+    cmd.env("PYTHONUNBUFFERED", "1");
     logs.push(format!(
         "starting local backend natively via {} ({})",
         runner.label(),
@@ -575,6 +672,7 @@ pub fn ensure_local_backend_with_log(
     apply_account_env(&mut cmd, client_dir);
     apply_steam_and_cef_env(&mut cmd, steam, None);
     apply_no_window(&mut cmd);
+    configure_backend_process_group(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| {
         format!(
@@ -584,53 +682,117 @@ pub fn ensure_local_backend_with_log(
         )
     })?;
 
+    let child_pid = child.id();
+    let child_pgid = if cfg!(unix) { Some(child_pid) } else { None };
+    let tail_stop = register_backend(child_pid, child_pgid, client_dir);
+
     if let Some(tx) = log_tx {
         tail_log_file_to_channel(
             log_file_path.to_path_buf(),
             initial_offset,
             "[backend] ",
             tx,
+            tail_stop,
         );
     }
 
     // First-time `uv run --with cryptography` on Linux/Steam Deck may download
-    // `cryptography` (or a managed Python), so allow extra startup headroom.
+    // `cryptography` (or a managed Python), and bundled `python.exe` inside Wine/Proton
+    // regularly takes 12-20s on first start (RSA keygen + cryptography import).
     let timeout_secs = match runner {
         BackendRunner::Uv(_) => 60,
-        BackendRunner::BundledPython(_) | BackendRunner::SystemPython(_) => 10,
+        BackendRunner::BundledPython(_) if is_running_under_wine() => 35,
+        BackendRunner::BundledPython(_) | BackendRunner::SystemPython(_) => 20,
     };
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut legacy_ports_open_since: Option<Instant> = None;
+
     while Instant::now() < deadline {
-        if tcp_port_open(8443) && tcp_port_open(3075) {
-            logs.push("local backend ready on TCP 8443 & 3075".to_string());
-            return Ok(Some(child));
+        if let Some(health) = backend_health(BACKEND_CONTROL_PORT) {
+            if health.ready {
+                logs.push(format!(
+                    "local backend ready (PID {}, TCP {}/{}, UDP {}/{})",
+                    health.pid.unwrap_or(child_pid),
+                    BACKEND_AUTH_PORT,
+                    BACKEND_LOBBY_PORT,
+                    BACKEND_DISCOVERY_PORT,
+                    BACKEND_STUN_PORT
+                ));
+                return Ok(Some(child));
+            }
+        } else if tcp_port_open(BACKEND_AUTH_PORT) && tcp_port_open(BACKEND_LOBBY_PORT) {
+            // Backwards compatibility with older backends that lack the control `health` op:
+            // wait briefly after both TCP ports open so server.serve_forever() is running.
+            let since = *legacy_ports_open_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_millis(500) {
+                logs.push("local backend ready on TCP 8443 & 3075".to_string());
+                return Ok(Some(child));
+            }
+        } else {
+            legacy_ports_open_since = None;
         }
         if let Ok(Some(status)) = child.try_wait() {
+            clear_tracked_backend();
+            let tail = read_log_tail(log_file_path, 8);
+            let detail = if tail.is_empty() {
+                format!("check {}", log_file_path.display())
+            } else {
+                format!("last log lines:\n{tail}")
+            };
             return Err(format!(
-                "local backend ({}) exited early with {status}; check {}",
-                runner.label(),
-                log_file_path.display()
+                "local backend ({}) exited early with {status}; {detail}",
+                runner.label()
             ));
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(120));
     }
 
-    logs.push(format!(
-        "warning: local backend did not open 8443/3075 within {timeout_secs}s"
-    ));
-    Ok(Some(child))
+    // Never boot the game against a timed-out/unready backend (causes Error 100 in-game).
+    let _ = process::terminate_pid_graceful_then_force(
+        child_pid,
+        child_pgid,
+        Duration::from_secs(2),
+    );
+    let _ = child.try_wait();
+    clear_tracked_backend();
+    let tail = read_log_tail(log_file_path, 8);
+    let detail = if tail.is_empty() {
+        format!("check {}", log_file_path.display())
+    } else {
+        format!("last log lines:\n{tail}")
+    };
+    Err(format!(
+        "local backend ({}) did not become ready on TCP 8443/3075 within {timeout_secs}s; {detail}",
+        runner.label()
+    ))
 }
 
-/// Tails newly appended lines from `log_path` into `log_tx` until the receiver
-/// disconnects (launcher exits). Never owns or blocks the child process's stdio.
+fn read_log_tail(path: &Path, max_lines: usize) -> String {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
+/// Tails newly appended lines from `log_path` into `log_tx` until `stop` is signaled
+/// or the receiver disconnects. Never owns or blocks the child process's stdio.
 fn tail_log_file_to_channel(
     log_path: PathBuf,
     mut offset: u64,
     prefix: &'static str,
     log_tx: mpsc::Sender<String>,
+    stop: Arc<AtomicBool>,
 ) {
     thread::spawn(move || loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         thread::sleep(Duration::from_millis(250));
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         let Ok(mut file) = File::open(&log_path) else {
             continue;
         };
@@ -797,6 +959,16 @@ fn find_system_python() -> Option<PathBuf> {
     None
 }
 
+fn probe_python_has_backend_deps(python: &Path) -> bool {
+    let mut cmd = Command::new(python);
+    cmd.args(["-c", "import sqlite3, ssl, cryptography"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    apply_no_window(&mut cmd);
+    cmd.status().is_ok_and(|s| s.success())
+}
+
 fn resolve_backend_runner_with(
     client_dir: &Path,
     is_windows: bool,
@@ -813,7 +985,21 @@ fn resolve_backend_runner_with(
 }
 
 fn resolve_backend_runner(client_dir: &Path) -> Option<BackendRunner> {
-    resolve_backend_runner_with(client_dir, cfg!(windows), find_uv_binary(), find_system_python())
+    if let Some(bundled) = find_bundled_python(client_dir, cfg!(windows)) {
+        return Some(BackendRunner::BundledPython(bundled));
+    }
+    let sys_python = find_system_python();
+    // On Linux/macOS, prefer a native system Python that already has sqlite3 + ssl +
+    // cryptography installed (instant <0.3s startup, offline-safe, avoids managed-Python
+    // sqlite3/OpenSSL issues under `uv`), otherwise fall back to `uv` or system Python.
+    if !cfg!(windows) {
+        if let Some(ref py) = sys_python {
+            if probe_python_has_backend_deps(py) {
+                return Some(BackendRunner::SystemPython(py.clone()));
+            }
+        }
+    }
+    resolve_backend_runner_with(client_dir, cfg!(windows), find_uv_binary(), sys_python)
 }
 
 fn build_backend_command(
@@ -826,7 +1012,7 @@ fn build_backend_command(
     cmd.current_dir(backend_dir);
     match runner {
         BackendRunner::BundledPython(_) => {
-            cmd.args(["-E", "-s", "-m", "local_auth.server"]);
+            cmd.args(["-E", "-s", "-u", "-m", "local_auth.server"]);
         }
         BackendRunner::Uv(_) => {
             cmd.args([
@@ -834,12 +1020,13 @@ fn build_backend_command(
                 "--with",
                 "cryptography",
                 "python",
+                "-u",
                 "-m",
                 "local_auth.server",
             ]);
         }
         BackendRunner::SystemPython(_) => {
-            cmd.args(["-m", "local_auth.server"]);
+            cmd.args(["-u", "-m", "local_auth.server"]);
         }
     }
     cmd.args([
@@ -857,65 +1044,6 @@ fn build_backend_command(
         game_server,
     ]);
     cmd
-}
-
-fn tcp_port_open(port: u16) -> bool {
-    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
-}
-
-/// Best-effort lookup of the process holding a local TCP listening port so
-/// port-conflict errors name the offending PID/executable instead of failing silently.
-fn describe_port_holder(port: u16) -> Option<String> {
-    #[cfg(target_os = "windows")]
-    {
-        let mut cmd = Command::new("netstat");
-        cmd.args(["-ano", "-p", "TCP"]);
-        apply_no_window(&mut cmd);
-        let out = cmd.output().ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let needle = format!(":{port}");
-        for line in text.lines() {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() >= 5
-                && cols[0].eq_ignore_ascii_case("TCP")
-                && cols[1].ends_with(&needle)
-                && cols[3].eq_ignore_ascii_case("LISTENING")
-            {
-                let pid = cols[4];
-                let mut tl = Command::new("tasklist");
-                tl.args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]);
-                apply_no_window(&mut tl);
-                if let Ok(tl_out) = tl.output() {
-                    let tl_text = String::from_utf8_lossy(&tl_out.stdout);
-                    if let Some(first) = tl_text.lines().next() {
-                        if let Some(name) = first.split(',').next() {
-                            let clean = name.trim().trim_matches('"');
-                            if !clean.is_empty() && !clean.starts_with("INFO:") {
-                                return Some(format!("{clean} (PID {pid})"));
-                            }
-                        }
-                    }
-                }
-                return Some(format!("PID {pid}"));
-            }
-        }
-        None
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let out = Command::new("lsof")
-            .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-t"])
-            .output()
-            .ok()?;
-        let pid = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?
-            .to_string();
-        Some(format!("PID {pid}"))
-    }
 }
 
 /// Builds the video dvar CLI arguments (`+set r_mode`, `r_displayMode`, `r_displayRefresh`).
@@ -1000,13 +1128,28 @@ pub fn launch_client_with_log(
     game_args.extend(build_video_args(&opts.video));
     game_args.extend(opts.extra_args.iter().cloned());
 
+    let default_runners_dir = opts
+        .runners_dir
+        .clone()
+        .or_else(|| opts.client_dir.parent().map(|p| p.join("runners")))
+        .unwrap_or_else(|| opts.client_dir.join("runners"));
+    let default_prefix_dir = opts
+        .default_prefix_dir
+        .clone()
+        .or_else(|| opts.client_dir.parent().map(|p| p.join("prefix")))
+        .unwrap_or_else(|| opts.client_dir.join("prefix"));
+
     let mut cmd = build_windows_or_wine_command(
         &opts.exe_path,
         &opts.game_dir,
         &game_args,
         opts.wine_bin.as_deref(),
         opts.wine_prefix.as_deref(),
+        &opts.wine_prefs,
+        &default_runners_dir,
+        &default_prefix_dir,
         true,
+        &mut logs,
     )?;
 
     let exe_name = opts
@@ -1015,12 +1158,20 @@ pub fn launch_client_with_log(
         .and_then(|n| n.to_str())
         .unwrap_or("codoMP_client_shipRetail.exe");
 
-    cmd.env("R1MOD_HOME", &opts.client_dir);
+    let env_path = |p: &Path| -> String {
+        if cfg!(target_os = "windows") {
+            p.to_string_lossy().into_owned()
+        } else {
+            posix_to_wine_path(p)
+        }
+    };
+
+    cmd.env("R1MOD_HOME", env_path(&opts.client_dir));
     if let Some(log_dir) = backend_log_path.and_then(|p| p.parent()) {
         let _ = fs::create_dir_all(log_dir);
-        cmd.env("R1MOD_LOG_DIR", log_dir);
+        cmd.env("R1MOD_LOG_DIR", env_path(log_dir));
     }
-    cmd.env("R1MOD_GAME_DIR", &opts.game_dir);
+    cmd.env("R1MOD_GAME_DIR", env_path(&opts.game_dir));
     cmd.env("R1MOD_TARGET_EXE", exe_name);
     cmd.env("R1MOD_RUNTIME_UNPACK_319", "1");
     cmd.env("R1MOD_PLAYER", &opts.player_name);
@@ -1035,7 +1186,7 @@ pub fn launch_client_with_log(
 
     let backend_dir = opts.client_dir.join("backend");
     if backend_dir.is_dir() {
-        cmd.env("R1MOD_BACKEND_DIR", &backend_dir);
+        cmd.env("R1MOD_BACKEND_DIR", env_path(&backend_dir));
     }
     if opts.skip_intro {
         cmd.env("R1MOD_SKIP_INTRO", "1");
@@ -1047,14 +1198,22 @@ pub fn launch_client_with_log(
             cmd.env("R1MOD_MASTER", master.trim());
         }
     }
-    apply_steam_and_cef_env(&mut cmd, Some(&steam_env), Some(opts.disable_cef));
+    apply_steam_and_cef_env_ext(&mut cmd, Some(&steam_env), Some(opts.disable_cef), true);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("could not start {}: {e}", opts.exe_path.display()))?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(mut backend) = backend_child.take() {
+                let _ = stop_local_backend_in(Some(&opts.client_dir));
+                let _ = backend.try_wait();
+            }
+            return Err(format!("could not start {}: {e}", opts.exe_path.display()));
+        }
+    };
+    let game_pid = child.id();
+    register_client_pid(game_pid);
     logs.push(format!(
-        "started client pid {} ({})",
-        child.id(),
+        "started client pid {game_pid} ({})",
         opts.exe_path.display()
     ));
 
@@ -1064,9 +1223,10 @@ pub fn launch_client_with_log(
             .map_err(|e| format!("failed waiting for client: {e}"))?;
         let code = status.code();
         logs.push(format!("client exited with {:?}", code));
+        wait_until_client_process_exits(Instant::now());
         if let Some(mut backend) = backend_child.take() {
-            let _ = backend.kill();
-            let _ = backend.wait();
+            let _ = stop_local_backend_in(Some(&opts.client_dir));
+            let _ = backend.try_wait();
             logs.push("stopped local backend after client exit".to_string());
         }
         return Ok(LaunchOutcome {
@@ -1078,10 +1238,16 @@ pub fn launch_client_with_log(
 
     if let Some(mut backend) = backend_child.take() {
         let mut game = child;
+        let client_dir = opts.client_dir.clone();
+        let spawned_at = Instant::now();
         thread::spawn(move || {
             let _ = game.wait();
-            let _ = backend.kill();
-            let _ = backend.wait();
+            // Under Wine/Proton (or launcher wrappers), the direct child process may
+            // hand off to wineserver and exit before the actual game exe finishes booting.
+            // Never kill the local backend while codoMP_client_shipRetail.exe is still alive.
+            wait_until_client_process_exits(spawned_at);
+            let _ = stop_local_backend_in(Some(&client_dir));
+            let _ = backend.try_wait();
         });
         return Ok(LaunchOutcome {
             child: None,
@@ -1095,6 +1261,26 @@ pub fn launch_client_with_log(
         exit_code: None,
         logs,
     })
+}
+
+/// Waits until no CoDOL client executable is running. If the direct spawned
+/// wrapper exited very quickly (e.g. Proton/Wine handoff), waits briefly for
+/// the real game process to appear before concluding the client has exited.
+fn wait_until_client_process_exits(spawned_at: Instant) {
+    let quick_wrapper_exit =
+        (!cfg!(target_os = "windows") || is_running_under_wine()) && spawned_at.elapsed() < Duration::from_secs(10);
+    if quick_wrapper_exit {
+        let grace_deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < grace_deadline {
+            if detect_running_processes().client {
+                break;
+            }
+            thread::sleep(Duration::from_millis(300));
+        }
+    }
+    while detect_running_processes().client {
+        thread::sleep(Duration::from_secs(1));
+    }
 }
 
 /// Launches the staged dedicated server via `start-server.ps1` (Windows) /
@@ -1208,24 +1394,41 @@ pub fn launch_server(opts: &ServerLaunchOptions) -> Result<LaunchOutcome, String
         ));
     };
 
+    let default_runners_dir = opts
+        .runners_dir
+        .clone()
+        .or_else(|| opts.server_dir.parent().map(|p| p.join("runners")))
+        .unwrap_or_else(|| opts.server_dir.join("runners"));
+    let default_prefix_dir = opts
+        .default_prefix_dir
+        .clone()
+        .or_else(|| opts.server_dir.parent().map(|p| p.join("prefix")))
+        .unwrap_or_else(|| opts.server_dir.join("prefix"));
+
+    let mut logs = Vec::new();
     let mut cmd = build_windows_or_wine_command(
         &exe_path,
         &opts.server_dir,
         &opts.extra_args,
         opts.wine_bin.as_deref(),
         opts.wine_prefix.as_deref(),
+        &opts.wine_prefs,
+        &default_runners_dir,
+        &default_prefix_dir,
         false,
+        &mut logs,
     )?;
 
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not start server {}: {e}", exe_path.display()))?;
+    register_server_pid(child.id());
 
-    let mut logs = vec![format!(
+    logs.push(format!(
         "started dedicated server pid {} ({})",
         child.id(),
         exe_path.display()
-    )];
+    ));
 
     if opts.wait {
         let status = child
@@ -1247,49 +1450,185 @@ pub fn launch_server(opts: &ServerLaunchOptions) -> Result<LaunchOutcome, String
     })
 }
 
-/// Constructs a native Windows `Command` or a Unix Wine/Proton/Whisky/CrossOver `Command`.
+fn merge_wine_dll_overrides(existing: Option<&str>) -> String {
+    // Load our <game>\version.dll proxy first (`version=n,b`) and disable Tencent's
+    // kernel-driver loaders (`ace-drv32`, `vsddrvdll`) under Wine/Proton so `ace-base.sys`
+    // does not crash winedevice.exe and trigger TP (13, 131079, 63).
+    runners::merge_dll_overrides(
+        existing,
+        &[("version", "n,b"), ("ace-drv32", "d"), ("vsddrvdll", "d")],
+    )
+}
+
+/// Constructs a native Windows `Command` or a Unix Wine/Soda/Proton/Whisky/CrossOver `Command`.
+#[allow(clippy::too_many_arguments)]
 fn build_windows_or_wine_command(
     exe_path: &Path,
     working_dir: &Path,
     args: &[String],
     wine_bin: Option<&Path>,
     wine_prefix: Option<&Path>,
+    wine_prefs: &WinePrefs,
+    runners_dir: &Path,
+    default_prefix_dir: &Path,
     inject_version_override: bool,
+    logs: &mut Vec<String>,
 ) -> Result<Command, String> {
     if cfg!(target_os = "windows") {
         let mut cmd = Command::new(exe_path);
         cmd.current_dir(working_dir).args(args);
+        if inject_version_override {
+            if let Some(ver) = wine_version() {
+                let existing = env::var("WINEDLLOVERRIDES").ok();
+                let overrides = merge_wine_dll_overrides(existing.as_deref());
+                logs.push(format!(
+                    "Wine/Proton detected ({ver}); setting WINEDLLOVERRIDES={overrides}"
+                ));
+                cmd.env("WINEDLLOVERRIDES", overrides);
+            }
+        }
         return Ok(cmd);
     }
 
+    if cfg!(target_os = "linux") {
+        let prefix = wine_prefix
+            .map(PathBuf::from)
+            .unwrap_or_else(|| runners::effective_prefix_dir(wine_prefs, default_prefix_dir));
+        let _ = fs::create_dir_all(&prefix);
+        let inv = runners::scan_local_runners(runners_dir, &prefix);
+        let resolved = runners::resolve_linux_runner(wine_bin, wine_prefs, &inv)?;
+        let existing_overrides = env::var("WINEDLLOVERRIDES").ok();
+
+        match resolved {
+            ResolvedRunner::Proton { script, label, .. } => {
+                let mut cmd = if let Some(umu) = &inv.umu_run {
+                    let mut c = Command::new(umu);
+                    if let Some(proton_dir) = script.parent() {
+                        c.env("PROTONPATH", proton_dir);
+                    }
+                    c.env("WINEPREFIX", &prefix)
+                        .env("GAMEID", "umu-0")
+                        .arg(exe_path)
+                        .args(args);
+                    logs.push(format!(
+                        "launching via umu-run + {label} (prefix {})",
+                        prefix.display()
+                    ));
+                    c
+                } else if let Some(sniper) = &inv.steam_sniper_run {
+                    let mut c = Command::new(sniper);
+                    c.arg("--")
+                        .arg(&script)
+                        .arg("run")
+                        .arg(exe_path)
+                        .args(args);
+                    logs.push(format!(
+                        "launching via SteamLinuxRuntime_sniper + {label} (compatdata {})",
+                        prefix.display()
+                    ));
+                    c
+                } else {
+                    let mut c = Command::new(&script);
+                    c.arg("run").arg(exe_path).args(args);
+                    logs.push(format!(
+                        "launching via {label} (compatdata {})",
+                        prefix.display()
+                    ));
+                    c
+                };
+                cmd.current_dir(working_dir);
+                cmd.env("STEAM_COMPAT_DATA_PATH", &prefix);
+                cmd.env("STEAM_COMPAT_APP_ID", "0");
+                if let Some(steam_root) = runners::find_steam_root_for_proton(&script) {
+                    cmd.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", steam_root);
+                }
+                if inject_version_override {
+                    let overrides = merge_wine_dll_overrides(existing_overrides.as_deref());
+                    cmd.env("WINEDLLOVERRIDES", overrides);
+                }
+                // Avoid 30-60s Wine WINSPOOL.DRV libcups DllMain hang on hosts without a running CUPS daemon.
+                if env::var_os("CUPS_SERVER").is_none() {
+                    cmd.env("CUPS_SERVER", "/nonexistent.sock");
+                }
+                return Ok(cmd);
+            }
+            ResolvedRunner::Wine { bin, label, .. } => {
+                let mut required_overrides: Vec<(&str, &str)> = Vec::new();
+                if inject_version_override {
+                    required_overrides.push(("version", "n,b"));
+                    required_overrides.push(("ace-drv32", "d"));
+                    required_overrides.push(("vsddrvdll", "d"));
+                    if wine_prefs.enable_dxvk {
+                        match runners::ensure_dxvk_in_prefix(&inv, &prefix, &bin, logs) {
+                            Ok(true) => {
+                                for dll in ["d3d8", "d3d9", "d3d10core", "d3d11", "dxgi"] {
+                                    required_overrides.push((dll, "n,b"));
+                                }
+                            }
+                            Ok(false) => {
+                                logs.push(
+                                    "DXVK enabled in preferences, but no DXVK package is installed yet (install in Runners tab); continuing with WineD3D."
+                                        .to_string(),
+                                );
+                            }
+                            Err(err) => {
+                                logs.push(format!(
+                                    "warning: failed to prepare DXVK in prefix ({err}); continuing with WineD3D"
+                                ));
+                            }
+                        }
+                    } else if inv.prefix_dxvk_version.is_some() {
+                        // Force Wine builtin D3D DLLs when the user disables DXVK on a prefix that has DXVK DLLs installed.
+                        for dll in ["d3d8", "d3d9", "d3d10core", "d3d11", "dxgi"] {
+                            required_overrides.push((dll, "b"));
+                        }
+                    }
+                }
+
+                let mut cmd = Command::new(&bin);
+                cmd.current_dir(working_dir).arg(exe_path).args(args);
+                cmd.env("WINEPREFIX", &prefix);
+                cmd.env("WINEARCH", "win64");
+                cmd.env("WINEESYNC", if wine_prefs.esync { "1" } else { "0" });
+                cmd.env("WINEFSYNC", if wine_prefs.fsync { "1" } else { "0" });
+                // Avoid 30-60s Wine WINSPOOL.DRV libcups DllMain hang on hosts without a running CUPS daemon.
+                if env::var_os("CUPS_SERVER").is_none() {
+                    cmd.env("CUPS_SERVER", "/nonexistent.sock");
+                }
+                if !required_overrides.is_empty() {
+                    let overrides = runners::merge_dll_overrides(
+                        existing_overrides.as_deref(),
+                        &required_overrides,
+                    );
+                    cmd.env("WINEDLLOVERRIDES", overrides);
+                }
+                logs.push(format!(
+                    "launching via {label} (prefix {})",
+                    prefix.display()
+                ));
+                return Ok(cmd);
+            }
+        }
+    }
+
+    // macOS / other Unix fallback (Wine, Whisky, CrossOver).
     let wine = match wine_bin {
         Some(p) => p.to_path_buf(),
         None => detect_wine_binary().ok_or_else(|| {
-            "Wine/Proton/Whisky/CrossOver not found; pass --wine or set R1XO_WINE".to_string()
+            "Wine/Whisky/CrossOver not found; pass --wine or set R1XO_WINE".to_string()
         })?,
     };
-
     let mut cmd = Command::new(&wine);
     cmd.current_dir(working_dir).arg(exe_path).args(args);
-
     if let Some(prefix) = wine_prefix {
         cmd.env("WINEPREFIX", prefix);
     }
-
     if inject_version_override {
-        let overrides = match env::var("WINEDLLOVERRIDES") {
-            Ok(existing) if !existing.is_empty() => {
-                if existing.contains("version=") {
-                    existing
-                } else {
-                    format!("{existing};version=n,b")
-                }
-            }
-            _ => "version=n,b".to_string(),
-        };
+        let existing = env::var("WINEDLLOVERRIDES").ok();
+        let overrides = merge_wine_dll_overrides(existing.as_deref());
         cmd.env("WINEDLLOVERRIDES", overrides);
     }
-
+    logs.push(format!("launching via Wine ({})", wine.display()));
     Ok(cmd)
 }
 
@@ -1321,21 +1660,29 @@ pub fn detect_wine_binary() -> Option<PathBuf> {
         }
     }
 
-    // Check Steam Proton installations on Linux.
+    // Check Steam Proton installations on Linux. Prefer the official `proton` entrypoint
+    // (invoked with `proton run` + STEAM_COMPAT_DATA_PATH) over raw `files/bin/wine`.
     if cfg!(target_os = "linux") {
         if let Ok(home) = env::var("HOME") {
-            let steam_common = PathBuf::from(home)
-                .join(".local/share/Steam/steamapps/common");
-            if let Ok(entries) = fs::read_dir(steam_common) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    if name.to_string_lossy().starts_with("Proton") {
-                        let proton_wine = entry.path().join("files/bin/wine");
-                        if proton_wine.is_file() {
-                            return Some(proton_wine);
+            let mut proton_scripts = Vec::new();
+            for steam_rel in [".local/share/Steam", ".steam/steam"] {
+                let steam_common = PathBuf::from(&home).join(steam_rel).join("steamapps/common");
+                if let Ok(entries) = fs::read_dir(steam_common) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if name.starts_with("Proton") {
+                            let script = entry.path().join("proton");
+                            if script.is_file() {
+                                proton_scripts.push((name, script));
+                            }
                         }
                     }
                 }
+            }
+            // Prefer newer / Experimental Proton deterministically instead of arbitrary readdir order.
+            proton_scripts.sort_by(|a, b| b.0.cmp(&a.0));
+            if let Some((_, script)) = proton_scripts.into_iter().next() {
+                return Some(script);
             }
         }
     }
@@ -1368,72 +1715,31 @@ pub struct RunningProcesses {
     pub server: bool,
 }
 
-/// Detects whether CoDOL 3.19 client and/or dedicated server processes are currently running.
+/// Detects whether CoDOL 3.19 client and/or dedicated server processes are currently running
+/// using native OS process enumeration (no `tasklist` subprocess spawning).
 pub fn detect_running_processes() -> RunningProcesses {
-    const CLIENT_NAMES: &[&str] = &["codomp_client_shipretail.exe"];
-    const SERVER_NAMES: &[&str] = &["codomp_319.exe", "codomp_319_debug.exe"];
+    let client_names = vec![
+        "codomp_client_shipretail.exe".to_string(),
+        "cod319_1649370_unpacked.exe".to_string(),
+    ];
+    let server_names = vec![
+        "codomp_319.exe".to_string(),
+        "codomp_319_debug.exe".to_string(),
+    ];
 
-    #[cfg(target_os = "windows")]
-    {
-        let mut cmd = Command::new("tasklist");
-        cmd.args(["/FO", "CSV", "/NH"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null());
-        apply_no_window(&mut cmd);
-        if let Ok(out) = cmd.output() {
-            let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-            return RunningProcesses {
-                client: CLIENT_NAMES.iter().any(|t| text.contains(t)),
-                server: SERVER_NAMES.iter().any(|t| text.contains(t)),
-            };
+    let mut res = RunningProcesses::default();
+    for (_, entry) in list_processes() {
+        if !res.client && process_matches_any(&entry, &client_names) {
+            res.client = true;
         }
-        RunningProcesses::default()
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let mut res = RunningProcesses::default();
-        if let Ok(entries) = fs::read_dir("/proc") {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                if !name.to_string_lossy().chars().all(|c| c.is_ascii_digit()) {
-                    continue;
-                }
-                if let Ok(bytes) = fs::read(entry.path().join("cmdline")) {
-                    let lower = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-                    if CLIENT_NAMES.iter().any(|t| lower.contains(t)) {
-                        res.client = true;
-                    }
-                    if SERVER_NAMES.iter().any(|t| lower.contains(t)) {
-                        res.server = true;
-                    }
-                }
-            }
+        if !res.server && process_matches_any(&entry, &server_names) {
+            res.server = true;
         }
-        res
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(out) = Command::new("ps")
-            .args(["-ax", "-o", "args="])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        {
-            let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-            return RunningProcesses {
-                client: CLIENT_NAMES.iter().any(|t| text.contains(t)),
-                server: SERVER_NAMES.iter().any(|t| text.contains(t)),
-            };
+        if res.client && res.server {
+            break;
         }
-        RunningProcesses::default()
     }
-
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-    {
-        RunningProcesses::default()
-    }
+    res
 }
 
 /// Returns `true` if a CoDOL 3.19 client or dedicated server process is currently running.
@@ -1445,17 +1751,30 @@ pub fn is_client_or_server_running() -> bool {
     r.client || r.server
 }
 
-/// Terminates running CoDOL 3.19 client processes and any local `local_auth.server`
-/// backend listening on ports 8443/3075.
+/// Terminates running CoDOL 3.19 client processes (and IIPSHostApp helper) plus
+/// any local `local_auth.server` backend listening on ports 8443/3075/20812.
 pub fn stop_client_processes() -> Result<Vec<String>, String> {
     let mut logs = Vec::new();
-    if kill_by_image_name("codoMP_client_shipRetail.exe") {
-        logs.push("Stopped CoDOL client (codoMP_client_shipRetail.exe).".to_string());
-    }
-    if let Some(pid) = find_backend_listener_pid() {
-        if kill_by_pid(pid) {
-            logs.push(format!("Stopped local backend (PID {pid})."));
+    let killed_clients = kill_processes_by_name(&[
+        "codoMP_client_shipRetail.exe",
+        "cod319_1649370_unpacked.exe",
+    ]);
+    if !killed_clients.is_empty() {
+        logs.push(format!(
+            "Stopped CoDOL client (PID {}).",
+            killed_clients
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        let killed_iips = kill_processes_by_name(&["IIPSHostApp.exe"]);
+        if !killed_iips.is_empty() {
+            logs.push("Stopped IIPS helper (IIPSHostApp.exe).".to_string());
         }
+    }
+    if let Some(pid) = stop_local_backend() {
+        logs.push(format!("Stopped local backend (PID {pid})."));
     }
     if logs.is_empty() {
         logs.push("No running client or local backend process found.".to_string());
@@ -1466,10 +1785,16 @@ pub fn stop_client_processes() -> Result<Vec<String>, String> {
 /// Terminates running r1xo dedicated server processes (`codoMP_319.exe` / `codoMP_319_debug.exe`).
 pub fn stop_server_processes() -> Result<Vec<String>, String> {
     let mut logs = Vec::new();
-    for img in ["codoMP_319.exe", "codoMP_319_debug.exe"] {
-        if kill_by_image_name(img) {
-            logs.push(format!("Stopped dedicated server ({img})."));
-        }
+    let killed = kill_processes_by_name(&["codoMP_319.exe", "codoMP_319_debug.exe"]);
+    if !killed.is_empty() {
+        logs.push(format!(
+            "Stopped dedicated server (PID {}).",
+            killed
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
     }
     if logs.is_empty() {
         logs.push("No running dedicated server process found.".to_string());
@@ -1477,118 +1802,10 @@ pub fn stop_server_processes() -> Result<Vec<String>, String> {
     Ok(logs)
 }
 
-fn kill_by_image_name(image: &str) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        let mut cmd = Command::new("taskkill");
-        cmd.args(["/F", "/IM", image])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        apply_no_window(&mut cmd);
-        cmd.status().is_ok_and(|s| s.success())
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Command::new("pkill")
-            .args(["-f", image])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    }
-}
-
-fn kill_by_pid(pid: u32) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        let mut cmd = Command::new("taskkill");
-        cmd.args(["/F", "/PID", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        apply_no_window(&mut cmd);
-        cmd.status().is_ok_and(|s| s.success())
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    }
-}
-
-/// Terminates any lingering local Python backend listening on TCP 8443 or 3075
-/// and waits briefly for the ports to release. Returns the killed PID if one was found.
+/// Gracefully stops any lingering local Python backend listening on TCP 8443/3075/20812
+/// and waits briefly for the ports to release. Returns the stopped PID if one was found.
 pub fn stop_local_backend() -> Option<u32> {
-    let pid = find_backend_listener_pid()?;
-    if !kill_by_pid(pid) {
-        return None;
-    }
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline && (tcp_port_open(8443) || tcp_port_open(3075)) {
-        thread::sleep(Duration::from_millis(50));
-    }
-    Some(pid)
-}
-
-/// Finds the PID of a local Python backend listening on TCP 8443 or 3075.
-fn find_backend_listener_pid() -> Option<u32> {
-    #[cfg(target_os = "windows")]
-    {
-        let mut cmd = Command::new("netstat");
-        cmd.args(["-ano", "-p", "TCP"]);
-        apply_no_window(&mut cmd);
-        let out = cmd.output().ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        for port in [8443u16, 3075] {
-            let needle = format!(":{port}");
-            for line in text.lines() {
-                let cols: Vec<&str> = line.split_whitespace().collect();
-                if cols.len() >= 5
-                    && cols[0].eq_ignore_ascii_case("TCP")
-                    && cols[1].ends_with(&needle)
-                    && cols[3].eq_ignore_ascii_case("LISTENING")
-                {
-                    if let Ok(pid) = cols[4].parse::<u32>() {
-                        let mut tl = Command::new("tasklist");
-                        tl.args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]);
-                        apply_no_window(&mut tl);
-                        if let Ok(tl_out) = tl.output() {
-                            let tl_text = String::from_utf8_lossy(&tl_out.stdout).to_ascii_lowercase();
-                            if tl_text.contains("python") {
-                                return Some(pid);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        for port in [8443u16, 3075] {
-            if let Ok(out) = Command::new("lsof")
-                .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-t"])
-                .output()
-            {
-                if let Some(pid) = String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .next()
-                    .and_then(|s| s.trim().parse::<u32>().ok())
-                {
-                    return Some(pid);
-                }
-            }
-        }
-        None
-    }
+    stop_local_backend_in(None)
 }
 
 fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
@@ -1858,12 +2075,13 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(
-            &args[..6],
+            &args[..7],
             [
                 "run",
                 "--with",
                 "cryptography",
                 "python",
+                "-u",
                 "-m",
                 "local_auth.server"
             ]
@@ -1950,7 +2168,8 @@ mod tests {
         fs::write(&path, format!("{structured}\nTraceback (most recent")).unwrap();
 
         let (tx, rx) = mpsc::channel();
-        tail_log_file_to_channel(path.clone(), 0, "[backend] ", tx);
+        let stop = Arc::new(AtomicBool::new(false));
+        tail_log_file_to_channel(path.clone(), 0, "[backend] ", tx, stop.clone());
 
         let first = rx
             .recv_timeout(std::time::Duration::from_secs(2))
@@ -1967,7 +2186,40 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("completed raw line");
         assert_eq!(second, "[backend] Traceback (most recent call last):");
+        stop.store(true, Ordering::SeqCst);
         drop(rx);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn strip_local_ca_tail_removes_der_encoded_codol_local_ca_block() {
+        // Base64 of b"\x00\x01codol-local-ca\x02" = "AAFj b2RvbC1sb2NhbC1jYQ I=" -> "AAFjb2RvbC1sb2NhbC1jYQI="
+        let pem = b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n\n\
+-----BEGIN CERTIFICATE-----\nAAFjb2RvbC1sb2NhbC1jYQI=\n-----END CERTIFICATE-----\n";
+        let stripped = strip_local_ca_tail(pem);
+        assert_eq!(
+            stripped,
+            b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"
+        );
+    }
+
+    #[test]
+    fn merge_wine_dll_overrides_adds_version_and_disables_ace_driver_loaders() {
+        assert_eq!(
+            merge_wine_dll_overrides(None),
+            "version=n,b;ace-drv32=d;vsddrvdll=d"
+        );
+        assert_eq!(
+            merge_wine_dll_overrides(Some("")),
+            "version=n,b;ace-drv32=d;vsddrvdll=d"
+        );
+        assert_eq!(
+            merge_wine_dll_overrides(Some("d3d9=n,b")),
+            "d3d9=n,b;version=n,b;ace-drv32=d;vsddrvdll=d"
+        );
+        assert_eq!(
+            merge_wine_dll_overrides(Some("d3d9=n,b;version=n")),
+            "d3d9=n,b;version=n;ace-drv32=d;vsddrvdll=d"
+        );
     }
 }

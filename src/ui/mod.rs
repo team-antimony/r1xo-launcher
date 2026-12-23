@@ -22,16 +22,20 @@ use crate::detect::{
 };
 use crate::launch::{
     detect_running_processes, is_client_or_server_running, launch_client_with_log, launch_server,
-    stop_client_processes, stop_local_backend, stop_server_processes, ClientLaunchOptions,
-    RunningProcesses, ServerLaunchOptions, VideoOptions,
+    stop_client_processes, stop_server_processes, ClientLaunchOptions, RunningProcesses,
+    ServerLaunchOptions, VideoOptions,
 };
 use crate::paths::{sanitize_user_path, StagingPaths};
+use crate::process::{is_backend_likely_running, stop_local_backend_in};
 use crate::releases::{
     apply_launcher_self_update, discover_releases, download_verify_and_stage, evaluate_auto_update,
     fetch_master_metadata, is_dev_build, load_cached_master_metadata, load_installed_state,
     relaunch_current_exe, verify_installed, Component, DiscoveryResult, DownloadProgress,
     InstalledComponent, InstalledState, MasterMetadata, ReleaseChannel, ReleaseInfo,
     VerificationReport,
+};
+use crate::runners::{
+    self, LocalRunnerInventory, RunnerCatalog, RunnerKind, RunnerProgress, RunnerRelease,
 };
 use crate::shortcuts::{create_shortcut, ShortcutTarget};
 use crate::theme::{Density, HexColor, ThemePack, ThemeRegistry};
@@ -48,6 +52,83 @@ enum UserEvent {
     Bg(BgEvent),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpKind {
+    LaunchClient,
+    LaunchServer,
+    StopClient,
+    StopServer,
+    Stage,
+    ExportLogs,
+    Runner,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct InFlightOps {
+    launch_client: bool,
+    launch_server: bool,
+    stop_client: bool,
+    stop_server: bool,
+    stage: u32,
+    export_logs: bool,
+    runner: bool,
+}
+
+impl InFlightOps {
+    fn is_busy(&self) -> bool {
+        self.launch_client
+            || self.launch_server
+            || self.stop_client
+            || self.stop_server
+            || self.stage > 0
+            || self.runner
+    }
+
+    fn clear(&mut self, kind: OpKind) {
+        match kind {
+            OpKind::LaunchClient => self.launch_client = false,
+            OpKind::LaunchServer => self.launch_server = false,
+            OpKind::StopClient => self.stop_client = false,
+            OpKind::StopServer => self.stop_server = false,
+            OpKind::Stage => self.stage = self.stage.saturating_sub(1),
+            OpKind::ExportLogs => self.export_logs = false,
+            OpKind::Runner => self.runner = false,
+        }
+    }
+}
+
+/// Ensures an in-flight UI operation is always cleared on the event loop even if
+/// a background worker thread panics before posting its normal completion event.
+struct OpGuard {
+    kind: OpKind,
+    proxy: EventLoopProxy<UserEvent>,
+    disarmed: bool,
+}
+
+impl OpGuard {
+    fn new(kind: OpKind, proxy: EventLoopProxy<UserEvent>) -> Self {
+        Self {
+            kind,
+            proxy,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for OpGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = self
+                .proxy
+                .send_event(UserEvent::Bg(BgEvent::OpAborted(self.kind)));
+        }
+    }
+}
+
 #[derive(Debug)]
 enum BgEvent {
     Log(String),
@@ -62,18 +143,51 @@ enum BgEvent {
     },
     VerifyDone(VerificationReport),
     LaunchDone {
+        kind: OpKind,
         ok: bool,
         close_after: bool,
         message: String,
+        procs: RunningProcesses,
     },
     ProcessState(RunningProcesses),
     StopDone {
+        kind: OpKind,
         message: String,
         procs: RunningProcesses,
     },
+    DetectDone {
+        gen: u64,
+        game_dir: Option<PathBuf>,
+        detection: Option<DetectionResult>,
+        save: bool,
+        recheck_toast: bool,
+        autofind_toast: bool,
+    },
+    ExportDone {
+        zip_path: PathBuf,
+        result: Result<usize, String>,
+    },
+    OpAborted(OpKind),
+    ShutdownReady,
     ShortcutDone {
         target: ShortcutTarget,
         result: Result<PathBuf, String>,
+    },
+    RunnerCatalogDone {
+        catalog: Box<RunnerCatalog>,
+        inventory: Box<LocalRunnerInventory>,
+    },
+    RunnerInventoryDone(Box<LocalRunnerInventory>),
+    RunnerProgress(RunnerProgress),
+    RunnerOpDone {
+        ok: bool,
+        message: String,
+        inventory: Box<LocalRunnerInventory>,
+        cleared_runner_id: Option<String>,
+    },
+    RunnerPathPicked {
+        is_prefix: bool,
+        path: PathBuf,
     },
 }
 
@@ -99,6 +213,7 @@ enum OpenDirTarget {
     Game,
     Staging,
     Logs,
+    Prefix,
 }
 
 #[derive(Debug, Deserialize)]
@@ -131,6 +246,26 @@ enum InMsg {
     },
     ResetTheme,
     SaveCustomTheme { id: String },
+    RefreshRunners,
+    InstallRunner { kind: String },
+    RemoveRunner { id: String, is_dxvk: bool },
+    ApplyDxvk,
+    ResetPrefix,
+    SaveWinePrefs { patch: Box<WinePrefsPatch> },
+    PickWineBin,
+    PickWinePrefix,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct WinePrefsPatch {
+    runner_mode: Option<String>,
+    prefer_system_wine: Option<bool>,
+    custom_wine_bin: Option<String>,
+    custom_prefix: Option<String>,
+    enable_dxvk: Option<bool>,
+    esync: Option<bool>,
+    fsync: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -194,12 +329,21 @@ enum OutMsg {
         downloaded: u64,
         total: Option<u64>,
     },
+    RunnerProgress {
+        kind: &'static str,
+        stage: String,
+        filename: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
 }
 
 #[derive(Debug, Serialize)]
 struct StatePayload {
     version: &'static str,
     channel: &'static str,
+    platform: &'static str,
+    runners_supported: bool,
     busy: bool,
     checking_updates: bool,
     status_line: String,
@@ -213,11 +357,58 @@ struct StatePayload {
     prefs: PrefsPayload,
     detection: DetectionPayload,
     releases: ReleasesPayload,
+    runners: Option<RunnersPayload>,
     themes: Vec<ThemeSummary>,
     active_theme_css: String,
     theme_dark: bool,
     has_theme_overrides: bool,
     wcag_warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct RunnersPayload {
+    checking: bool,
+    runner_mode: String,
+    prefer_system_wine: bool,
+    custom_wine_bin: String,
+    custom_prefix: String,
+    default_prefix: String,
+    enable_dxvk: bool,
+    esync: bool,
+    fsync: bool,
+    active_summary: String,
+    env_summary: String,
+    prefix_initialized: bool,
+    prefix_dxvk_version: Option<String>,
+    dxvk_installed: bool,
+    options: Vec<RunnerOptionPayload>,
+    catalog: RunnerCatalogPayload,
+}
+
+#[derive(Debug, Serialize)]
+struct RunnerOptionPayload {
+    value: String,
+    label: String,
+}
+
+#[derive(Debug, Serialize)]
+struct RunnerCatalogPayload {
+    soda: RunnerRowPayload,
+    wine_proton: RunnerRowPayload,
+    ge_proton: RunnerRowPayload,
+    dxvk: RunnerRowPayload,
+}
+
+#[derive(Debug, Serialize)]
+struct RunnerRowPayload {
+    kind: &'static str,
+    installed_id: Option<String>,
+    installed_version: Option<String>,
+    latest_id: Option<String>,
+    latest_version: Option<String>,
+    latest_size_bytes: u64,
+    update_available: bool,
+    error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -342,9 +533,15 @@ struct LauncherState {
     master_meta: Option<MasterMetadata>,
     client_verify: Option<VerificationReport>,
     server_verify: Option<VerificationReport>,
+    runner_catalog: RunnerCatalog,
+    runner_inventory: LocalRunnerInventory,
+    checking_runners: bool,
 
-    busy: bool,
+    ops: InFlightOps,
     checking_updates: bool,
+    detecting_game: bool,
+    detect_gen: u64,
+    closing: bool,
     running: RunningProcesses,
     status_line: String,
     logs: Vec<String>,
@@ -369,8 +566,16 @@ impl LauncherState {
         apply_theme_overrides(&mut theme, &prefs);
 
         let build_registry = BuildRegistry::new();
-        let game_dir = resolve_game_dir(&cli, &paths, &ini, &build_registry);
-        let detection = autodetect_in_dir(&game_dir, &build_registry);
+        let initial_game_dir = cli
+            .effective_game_dir()
+            .map(|p| sanitize_user_path(&p.to_string_lossy()))
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| {
+                ini.get("game_dir")
+                    .map(sanitize_user_path)
+                    .filter(|p| !p.as_os_str().is_empty())
+            })
+            .unwrap_or_else(|| paths.client_dir.clone());
         let installed = load_installed_state(&paths.root);
         let master_meta = load_cached_master_metadata(&paths.root);
 
@@ -416,7 +621,7 @@ impl LauncherState {
             logs.push(format!("Theme load warning: {e}"));
         }
 
-        let state = Self {
+        let mut state = Self {
             cli,
             paths,
             prefs,
@@ -446,24 +651,102 @@ impl LauncherState {
             registry,
             theme,
             build_registry,
-            game_dir,
-            detection,
+            game_dir: initial_game_dir,
+            detection: DetectionResult::NotFound,
             discovery: DiscoveryResult::default(),
             installed,
             master_meta,
             client_verify: None,
             server_verify: None,
-            busy: false,
+            runner_catalog: RunnerCatalog::default(),
+            runner_inventory: LocalRunnerInventory::default(),
+            checking_runners: runners::runners_supported(),
+            ops: InFlightOps::default(),
             checking_updates: true,
-            running: detect_running_processes(),
-            status_line: "Checking for updates...".to_owned(),
+            detecting_game: true,
+            detect_gen: 1,
+            closing: false,
+            running: RunningProcesses::default(),
+            status_line: "Checking installation and updates...".to_owned(),
             logs,
             proxy,
         };
 
+        state.spawn_initial_detect();
         state.spawn_refresh_all(true);
+        if runners::runners_supported() {
+            state.spawn_refresh_runners();
+        }
         state.spawn_process_watcher();
         state
+    }
+
+    fn spawn_initial_detect(&mut self) {
+        let gen = self.detect_gen;
+        let cli = self.cli.clone();
+        let paths = self.paths.clone();
+        let ini = self.ini.clone();
+        let registry = self.build_registry.clone();
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let procs = detect_running_processes();
+            let _ = proxy.send_event(UserEvent::Bg(BgEvent::ProcessState(procs)));
+            let dir = resolve_game_dir(&cli, &paths, &ini, &registry);
+            let detection = autodetect_in_dir(&dir, &registry);
+            let _ = proxy.send_event(UserEvent::Bg(BgEvent::DetectDone {
+                gen,
+                game_dir: Some(dir),
+                detection: Some(detection),
+                save: false,
+                recheck_toast: false,
+                autofind_toast: false,
+            }));
+        });
+    }
+
+    fn spawn_detect_dir(&mut self, dir: PathBuf, save: bool, recheck_toast: bool) {
+        self.detect_gen = self.detect_gen.wrapping_add(1);
+        let gen = self.detect_gen;
+        self.detecting_game = true;
+        self.game_dir = dir.clone();
+        let registry = self.build_registry.clone();
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let detection = autodetect_in_dir(&dir, &registry);
+            let _ = proxy.send_event(UserEvent::Bg(BgEvent::DetectDone {
+                gen,
+                game_dir: Some(dir),
+                detection: Some(detection),
+                save,
+                recheck_toast,
+                autofind_toast: false,
+            }));
+        });
+    }
+
+    fn spawn_autofind_game(&mut self) {
+        self.detect_gen = self.detect_gen.wrapping_add(1);
+        let gen = self.detect_gen;
+        self.detecting_game = true;
+        let registry = self.build_registry.clone();
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let (game_dir, detection) = match scan_common_game_dirs(&registry) {
+                Some(found) => {
+                    let det = autodetect_in_dir(&found, &registry);
+                    (Some(found), Some(det))
+                }
+                None => (None, None),
+            };
+            let _ = proxy.send_event(UserEvent::Bg(BgEvent::DetectDone {
+                gen,
+                game_dir,
+                detection,
+                save: true,
+                recheck_toast: false,
+                autofind_toast: true,
+            }));
+        });
     }
 
     fn spawn_process_watcher(&self) {
@@ -556,7 +839,7 @@ impl LauncherState {
         if safe.is_empty() {
             return;
         }
-        if is_client_or_server_running() {
+        if self.running.client || self.running.server {
             let msg = "Cannot switch profiles while client or server is running.";
             self.push_log(webview, msg);
             self.send_toast(webview, msg, "warn");
@@ -587,8 +870,7 @@ impl LauncherState {
         if let Some(dir_str) = self.ini.get("game_dir") {
             let candidate = sanitize_user_path(dir_str);
             if !candidate.as_os_str().is_empty() && candidate != self.game_dir {
-                self.game_dir = candidate;
-                self.detection = autodetect_in_dir(&self.game_dir, &self.build_registry);
+                self.spawn_detect_dir(candidate, false, false);
             }
         }
         self.skip_intro = self.ini.skip_intro();
@@ -620,7 +902,7 @@ impl LauncherState {
             self.send_toast(webview, "Cannot delete the default profile.", "warn");
             return;
         }
-        if is_client_or_server_running() {
+        if self.running.client || self.running.server {
             let msg = "Cannot delete profiles while client or server is running.";
             self.push_log(webview, msg);
             self.send_toast(webview, msg, "warn");
@@ -646,10 +928,18 @@ impl LauncherState {
         }
     }
 
-    fn set_game_dir(&mut self, webview: &wry::WebView, dir: PathBuf) {
+    fn apply_detected_game_dir(
+        &mut self,
+        webview: &wry::WebView,
+        dir: PathBuf,
+        detection: DetectionResult,
+        save: bool,
+    ) {
         self.game_dir = dir;
-        self.detection = autodetect_in_dir(&self.game_dir, &self.build_registry);
-        self.save_ini_and_prefs(webview);
+        self.detection = detection;
+        if save {
+            self.save_ini_and_prefs(webview);
+        }
         let msg = match &self.detection {
             DetectionResult::Verified { spec, .. } => format!(
                 "Verified retail {} ({}) in {}",
@@ -739,7 +1029,7 @@ impl LauncherState {
             self.push_log(webview, format!("No {comp} release metadata available."));
             return;
         };
-        self.busy = true;
+        self.ops.stage += 1;
         self.push_log(webview, format!("Downloading {comp} {}...", rel.version));
         let proxy = self.proxy.clone();
         let staging_root = self.paths.root.clone();
@@ -758,180 +1048,30 @@ impl LauncherState {
     }
 
     fn export_support_logs(&mut self, webview: &wry::WebView) {
-        let zip_path = self.paths.root.join("r1xo-support-logs.zip");
-        let result = (|| -> Result<usize, String> {
-            use std::io::Write;
-            let file = std::fs::File::create(&zip_path)
-                .map_err(|e| format!("cannot create {}: {e}", zip_path.display()))?;
-            let mut zip = zip::ZipWriter::new(file);
-            let opts = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated);
-            let mut count = 0usize;
-
-            // 1. Launcher session log + environment summary
-            let mut header = format!(
-                "r1xo launcher {} ({})\nstaging_root: {}\ngame_dir: {}\n\n",
-                env!("R1_VERSION"),
-                env!("R1_BUILD_CHANNEL"),
-                self.paths.root.display(),
-                self.game_dir.display()
-            );
-            for line in &self.logs {
-                header.push_str(line);
-                header.push('\n');
-            }
-            zip.start_file("launcher.log", opts).map_err(|e| e.to_string())?;
-            zip.write_all(header.as_bytes()).map_err(|e| e.to_string())?;
-            count += 1;
-
-            // 2. Redacted r1xo.ini
-            if let Ok(raw_ini) = std::fs::read_to_string(&self.paths.ini_path) {
-                let mut redacted = String::new();
-                for line in raw_ini.lines() {
-                    let lower = line.to_ascii_lowercase();
-                    if lower.contains("password") || lower.contains("rcon") || lower.contains("secret") {
-                        if let Some((k, _)) = line.split_once('=') {
-                            redacted.push_str(k.trim_end());
-                            redacted.push_str("=<redacted>\n");
-                            continue;
-                        }
-                    }
-                    redacted.push_str(line);
-                    redacted.push('\n');
-                }
-                zip.start_file("r1xo.ini", opts).map_err(|e| e.to_string())?;
-                zip.write_all(redacted.as_bytes()).map_err(|e| e.to_string())?;
-                count += 1;
-            }
-
-            // 3. Backend log (if present)
-            for candidate in [
-                self.paths.logs_dir.join("backend.log"),
-                self.paths.client_dir.join("backend").join("backend.log"),
-            ] {
-                if let Ok(bytes) = std::fs::read(&candidate) {
-                    zip.start_file("backend.log", opts).map_err(|e| e.to_string())?;
-                    zip.write_all(&bytes).map_err(|e| e.to_string())?;
-                    count += 1;
-                    break;
-                }
-            }
-
-            // Previous backend session (rotated by launch.rs at startup)
-            for candidate in [
-                self.paths.logs_dir.join("backend.log.old"),
-                self.paths.client_dir.join("backend").join("backend.log.old"),
-            ] {
-                if let Ok(bytes) = std::fs::read(&candidate) {
-                    zip.start_file("backend.log.old", opts).map_err(|e| e.to_string())?;
-                    zip.write_all(&bytes).map_err(|e| e.to_string())?;
-                    count += 1;
-                    break;
-                }
-            }
-
-            // 3a. Backend structured event log (JSONL) and its rotated previous file
-            for fname in ["local-auth.jsonl", "local-auth.jsonl.1"] {
-                let candidate = self.paths.client_dir.join("backend").join("logs").join(fname);
-                if let Ok(bytes) = std::fs::read(&candidate) {
-                    zip.start_file(fname, opts).map_err(|e| e.to_string())?;
-                    zip.write_all(&bytes).map_err(|e| e.to_string())?;
-                    count += 1;
-                }
-            }
-
-            // 3b. Client session logs (r1xo.log, rotated previous session, proxy/iips logs)
-            for fname in [
-                "r1xo.log",
-                "r1xo.log.old",
-                "r1xo-iips.log",
-                "r1xo-version.log",
-            ] {
-                for candidate in [
-                    self.paths.logs_dir.join(fname),
-                    self.paths.client_dir.join(fname),
-                ] {
-                    if let Ok(bytes) = std::fs::read(&candidate) {
-                        zip.start_file(fname, opts).map_err(|e| e.to_string())?;
-                        zip.write_all(&bytes).map_err(|e| e.to_string())?;
-                        count += 1;
-                        break;
-                    }
-                }
-            }
-
-            // 3c. Most recent client crash summary (.txt, not raw .dmp)
-            let dumps_dir = self.paths.client_dir.join("minidumps");
-            if let Ok(entries) = std::fs::read_dir(&dumps_dir) {
-                let mut newest_txt: Option<(std::time::SystemTime, PathBuf)> = None;
-                for ent in entries.flatten() {
-                    let path = ent.path();
-                    if path.extension().and_then(|e| e.to_str()) == Some("txt") {
-                        if let Ok(meta) = std::fs::metadata(&path) {
-                            if let Ok(mtime) = meta.modified() {
-                                if newest_txt.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
-                                    newest_txt = Some((mtime, path));
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some((_, crash_txt)) = newest_txt {
-                    if let Ok(bytes) = std::fs::read(&crash_txt) {
-                        let name = crash_txt
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("latest-crash.txt");
-                        zip.start_file(format!("minidumps/{name}"), opts)
-                            .map_err(|e| e.to_string())?;
-                        zip.write_all(&bytes).map_err(|e| e.to_string())?;
-                        count += 1;
-                    }
-                }
-            }
-
-            // 4. Most recent server qconsole.log (if present under server/data/home/)
-            let home_dir = self.paths.server_dir.join("data").join("home");
-            if let Ok(entries) = std::fs::read_dir(&home_dir) {
-                let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
-                for ent in entries.flatten() {
-                    let candidate = ent.path().join("main").join("qconsole.log");
-                    if let Ok(meta) = std::fs::metadata(&candidate) {
-                        if let Ok(mtime) = meta.modified() {
-                            if newest.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
-                                newest = Some((mtime, candidate));
-                            }
-                        }
-                    }
-                }
-                if let Some((_, qlog)) = newest {
-                    if let Ok(bytes) = std::fs::read(&qlog) {
-                        zip.start_file("qconsole.log", opts).map_err(|e| e.to_string())?;
-                        zip.write_all(&bytes).map_err(|e| e.to_string())?;
-                        count += 1;
-                    }
-                }
-            }
-
-            zip.finish().map_err(|e| e.to_string())?;
-            Ok(count)
-        })();
-
-        match result {
-            Ok(n) => {
-                self.status_line = format!("Exported {n} support log file(s) to {}", zip_path.display());
-                self.push_log(webview, self.status_line.clone());
-                self.send_toast(webview, format!("Exported {n} support log(s)"), "ok");
-                reveal_file_in_os(&zip_path, &self.paths.root);
-            }
-            Err(err) => {
-                self.status_line = format!("Support log export failed: {err}");
-                self.push_log(webview, self.status_line.clone());
-            }
+        if self.ops.export_logs {
+            self.send_toast(webview, "Support log export already in progress.", "warn");
+            return;
         }
+        self.ops.export_logs = true;
+        self.push_log(webview, "Exporting support logs...");
+        let paths = self.paths.clone();
+        let game_dir = self.game_dir.clone();
+        let logs = self.logs.clone();
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let mut guard = OpGuard::new(OpKind::ExportLogs, proxy.clone());
+            let zip_path = paths.root.join("r1xo-support-logs.zip");
+            let result = build_support_logs_zip(&paths, &game_dir, &logs, &zip_path);
+            guard.disarm();
+            let _ = proxy.send_event(UserEvent::Bg(BgEvent::ExportDone { zip_path, result }));
+        });
     }
 
     fn spawn_launch_client(&mut self, webview: &wry::WebView) {
+        if self.ops.is_busy() {
+            self.send_toast(webview, "Another task is already in progress.", "warn");
+            return;
+        }
         let exe_path = match &self.detection {
             DetectionResult::Verified { selected, .. } => selected.clone(),
             _ => {
@@ -943,7 +1083,7 @@ impl LauncherState {
             }
         };
         self.save_ini_and_prefs(webview);
-        self.busy = true;
+        self.ops.launch_client = true;
         send_to_js(webview, &OutMsg::ExpandLog);
         self.push_log(webview, "Preparing game folder and starting client...");
 
@@ -967,6 +1107,9 @@ impl LauncherState {
                 .collect(),
             wine_bin: self.cli.wine.clone(),
             wine_prefix: self.cli.wineprefix.clone(),
+            wine_prefs: self.prefs.wine.clone(),
+            runners_dir: Some(self.paths.runners_dir.clone()),
+            default_prefix_dir: Some(self.paths.wine_prefix_dir.clone()),
             steam: self.steam.trim().to_string(),
             steam_app_id: self.steam_app_id.trim().to_string(),
             steam_sdk_dir: self.ini.steam_sdk_dir().to_string(),
@@ -977,6 +1120,7 @@ impl LauncherState {
         let backend_log = self.paths.logs_dir.join("backend.log");
         let proxy = self.proxy.clone();
         thread::spawn(move || {
+            let mut guard = OpGuard::new(OpKind::LaunchClient, proxy.clone());
             let (log_tx, log_rx) = std::sync::mpsc::channel::<String>();
             let fwd_proxy = proxy.clone();
             thread::spawn(move || {
@@ -985,22 +1129,28 @@ impl LauncherState {
                 }
             });
             let res = launch_client_with_log(&opts, Some(log_tx), Some(&backend_log));
+            let procs = detect_running_processes();
+            guard.disarm();
             match res {
                 Ok(outcome) => {
                     for l in outcome.logs {
                         let _ = proxy.send_event(UserEvent::Bg(BgEvent::Log(l)));
                     }
                     let _ = proxy.send_event(UserEvent::Bg(BgEvent::LaunchDone {
+                        kind: OpKind::LaunchClient,
                         ok: true,
                         close_after,
                         message: "Client started.".to_owned(),
+                        procs,
                     }));
                 }
                 Err(err) => {
                     let _ = proxy.send_event(UserEvent::Bg(BgEvent::LaunchDone {
+                        kind: OpKind::LaunchClient,
                         ok: false,
                         close_after: false,
                         message: format!("Launch failed: {err}"),
+                        procs,
                     }));
                 }
             }
@@ -1008,8 +1158,12 @@ impl LauncherState {
     }
 
     fn spawn_launch_server(&mut self, webview: &wry::WebView) {
+        if self.ops.is_busy() {
+            self.send_toast(webview, "Another task is already in progress.", "warn");
+            return;
+        }
         self.save_ini_and_prefs(webview);
-        self.busy = true;
+        self.ops.launch_server = true;
         send_to_js(webview, &OutMsg::ExpandLog);
         self.push_log(webview, "Starting staged dedicated server...");
         let opts = ServerLaunchOptions {
@@ -1020,35 +1174,53 @@ impl LauncherState {
             extra_args: Vec::new(),
             wine_bin: self.cli.wine.clone(),
             wine_prefix: self.cli.wineprefix.clone(),
+            wine_prefs: self.prefs.wine.clone(),
+            runners_dir: Some(self.paths.runners_dir.clone()),
+            default_prefix_dir: Some(self.paths.wine_prefix_dir.clone()),
             wait: false,
         };
         let proxy = self.proxy.clone();
-        thread::spawn(move || match launch_server(&opts) {
-            Ok(outcome) => {
-                for l in outcome.logs {
-                    let _ = proxy.send_event(UserEvent::Bg(BgEvent::Log(l)));
+        thread::spawn(move || {
+            let mut guard = OpGuard::new(OpKind::LaunchServer, proxy.clone());
+            let res = launch_server(&opts);
+            let procs = detect_running_processes();
+            guard.disarm();
+            match res {
+                Ok(outcome) => {
+                    for l in outcome.logs {
+                        let _ = proxy.send_event(UserEvent::Bg(BgEvent::Log(l)));
+                    }
+                    let _ = proxy.send_event(UserEvent::Bg(BgEvent::LaunchDone {
+                        kind: OpKind::LaunchServer,
+                        ok: true,
+                        close_after: false,
+                        message: "Dedicated server started.".to_owned(),
+                        procs,
+                    }));
                 }
-                let _ = proxy.send_event(UserEvent::Bg(BgEvent::LaunchDone {
-                    ok: true,
-                    close_after: false,
-                    message: "Dedicated server started.".to_owned(),
-                }));
-            }
-            Err(err) => {
-                let _ = proxy.send_event(UserEvent::Bg(BgEvent::LaunchDone {
-                    ok: false,
-                    close_after: false,
-                    message: format!("Server launch failed: {err}"),
-                }));
+                Err(err) => {
+                    let _ = proxy.send_event(UserEvent::Bg(BgEvent::LaunchDone {
+                        kind: OpKind::LaunchServer,
+                        ok: false,
+                        close_after: false,
+                        message: format!("Server launch failed: {err}"),
+                        procs,
+                    }));
+                }
             }
         });
     }
 
     fn spawn_stop_client(&mut self, webview: &wry::WebView) {
-        self.busy = true;
+        if self.ops.is_busy() {
+            self.send_toast(webview, "Another task is already in progress.", "warn");
+            return;
+        }
+        self.ops.stop_client = true;
         self.push_log(webview, "Stopping client and local backend...");
         let proxy = self.proxy.clone();
         thread::spawn(move || {
+            let mut guard = OpGuard::new(OpKind::StopClient, proxy.clone());
             let msg = match stop_client_processes() {
                 Ok(lines) => {
                     for l in &lines {
@@ -1059,15 +1231,25 @@ impl LauncherState {
                 Err(err) => format!("Failed to stop client: {err}"),
             };
             let procs = detect_running_processes();
-            let _ = proxy.send_event(UserEvent::Bg(BgEvent::StopDone { message: msg, procs }));
+            guard.disarm();
+            let _ = proxy.send_event(UserEvent::Bg(BgEvent::StopDone {
+                kind: OpKind::StopClient,
+                message: msg,
+                procs,
+            }));
         });
     }
 
     fn spawn_stop_server(&mut self, webview: &wry::WebView) {
-        self.busy = true;
+        if self.ops.is_busy() {
+            self.send_toast(webview, "Another task is already in progress.", "warn");
+            return;
+        }
+        self.ops.stop_server = true;
         self.push_log(webview, "Stopping dedicated server...");
         let proxy = self.proxy.clone();
         thread::spawn(move || {
+            let mut guard = OpGuard::new(OpKind::StopServer, proxy.clone());
             let msg = match stop_server_processes() {
                 Ok(lines) => {
                     for l in &lines {
@@ -1078,7 +1260,12 @@ impl LauncherState {
                 Err(err) => format!("Failed to stop server: {err}"),
             };
             let procs = detect_running_processes();
-            let _ = proxy.send_event(UserEvent::Bg(BgEvent::StopDone { message: msg, procs }));
+            guard.disarm();
+            let _ = proxy.send_event(UserEvent::Bg(BgEvent::StopDone {
+                kind: OpKind::StopServer,
+                message: msg,
+                procs,
+            }));
         });
     }
 
@@ -1091,31 +1278,42 @@ impl LauncherState {
                 .join("codoMP_319.exe")
                 .is_file();
 
-        let detection = match &self.detection {
-            DetectionResult::Verified { selected, spec, .. } => DetectionPayload {
-                status: "verified",
-                label: format!("Verified retail {} ({})", spec.version_label, spec.build_number),
-                version: Some(spec.version_label.clone()),
-                build_number: Some(spec.build_number),
-                exe_path: Some(selected.to_string_lossy().to_string()),
-                reason: None,
-            },
-            DetectionResult::RejectedOnly { rejected } => DetectionPayload {
-                status: "rejected",
-                label: "Unpacked or modified executable rejected".to_owned(),
-                version: None,
-                build_number: rejected.first().and_then(|r| r.build_number),
-                exe_path: rejected.first().map(|r| r.path.to_string_lossy().to_string()),
-                reason: rejected.first().map(|r| r.reason.clone()),
-            },
-            DetectionResult::NotFound => DetectionPayload {
+        let detection = if self.detecting_game {
+            DetectionPayload {
                 status: "not_found",
-                label: "No retail CoDOL executable found".to_owned(),
+                label: "Checking game folder...".to_owned(),
                 version: None,
                 build_number: None,
                 exe_path: None,
                 reason: None,
-            },
+            }
+        } else {
+            match &self.detection {
+                DetectionResult::Verified { selected, spec, .. } => DetectionPayload {
+                    status: "verified",
+                    label: format!("Verified retail {} ({})", spec.version_label, spec.build_number),
+                    version: Some(spec.version_label.clone()),
+                    build_number: Some(spec.build_number),
+                    exe_path: Some(selected.to_string_lossy().to_string()),
+                    reason: None,
+                },
+                DetectionResult::RejectedOnly { rejected } => DetectionPayload {
+                    status: "rejected",
+                    label: "Unpacked or modified executable rejected".to_owned(),
+                    version: None,
+                    build_number: rejected.first().and_then(|r| r.build_number),
+                    exe_path: rejected.first().map(|r| r.path.to_string_lossy().to_string()),
+                    reason: rejected.first().map(|r| r.reason.clone()),
+                },
+                DetectionResult::NotFound => DetectionPayload {
+                    status: "not_found",
+                    label: "No retail CoDOL executable found".to_owned(),
+                    version: None,
+                    build_number: None,
+                    exe_path: None,
+                    reason: None,
+                },
+            }
         };
 
         let themes = self
@@ -1135,7 +1333,9 @@ impl LauncherState {
         StatePayload {
             version: env!("R1_VERSION"),
             channel: env!("R1_BUILD_CHANNEL"),
-            busy: self.busy,
+            platform: runners::host_platform(),
+            runners_supported: runners::runners_supported(),
+            busy: self.ops.is_busy(),
             checking_updates: self.checking_updates,
             status_line: self.status_line.clone(),
             staging_dir: self.paths.root.to_string_lossy().to_string(),
@@ -1205,6 +1405,7 @@ impl LauncherState {
                     listed_servers: m.listed_servers,
                 }),
             },
+            runners: runners::runners_supported().then(|| self.build_runners_payload()),
             themes,
             active_theme_css: self.theme.to_css_vars(),
             theme_dark: self.theme.dark,
@@ -1239,48 +1440,59 @@ impl LauncherState {
                 self.emit_state(webview);
             }
             InMsg::PickGameDir => {
-                let mut dlg = rfd::FileDialog::new().set_title("Select Call of Duty: Online Folder");
-                if self.game_dir.is_dir() {
-                    dlg = dlg.set_directory(&self.game_dir);
+                #[cfg(target_os = "macos")]
+                {
+                    let mut dlg = rfd::FileDialog::new().set_title("Select Call of Duty: Online Folder");
+                    if self.game_dir.is_dir() {
+                        dlg = dlg.set_directory(&self.game_dir);
+                    }
+                    if let Some(dir) = dlg.pick_folder() {
+                        let clean = sanitize_user_path(&dir.to_string_lossy());
+                        self.spawn_detect_dir(clean, true, false);
+                    }
+                    self.emit_state(webview);
                 }
-                if let Some(dir) = dlg.pick_folder() {
-                    let clean = sanitize_user_path(&dir.to_string_lossy());
-                    self.set_game_dir(webview, clean);
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let start_dir = self.game_dir.clone();
+                    let registry = self.build_registry.clone();
+                    let proxy = self.proxy.clone();
+                    self.detect_gen = self.detect_gen.wrapping_add(1);
+                    let gen = self.detect_gen;
+                    thread::spawn(move || {
+                        let mut dlg =
+                            rfd::FileDialog::new().set_title("Select Call of Duty: Online Folder");
+                        if start_dir.is_dir() {
+                            dlg = dlg.set_directory(&start_dir);
+                        }
+                        if let Some(dir) = dlg.pick_folder() {
+                            let clean = sanitize_user_path(&dir.to_string_lossy());
+                            let detection = autodetect_in_dir(&clean, &registry);
+                            let _ = proxy.send_event(UserEvent::Bg(BgEvent::DetectDone {
+                                gen,
+                                game_dir: Some(clean),
+                                detection: Some(detection),
+                                save: true,
+                                recheck_toast: false,
+                                autofind_toast: false,
+                            }));
+                        }
+                    });
                 }
-                self.emit_state(webview);
             }
             InMsg::SetGameDir { path } => {
                 let p = sanitize_user_path(&path);
-                self.set_game_dir(webview, p);
+                self.spawn_detect_dir(p, true, false);
                 self.emit_state(webview);
             }
             InMsg::RecheckGame => {
-                self.detection = autodetect_in_dir(&self.game_dir, &self.build_registry);
-                let msg = match &self.detection {
-                    DetectionResult::Verified { spec, .. } => {
-                        self.send_toast(webview, format!("Verified retail {}", spec.version_label), "ok");
-                        format!("Re-checked: verified retail {} ({}).", spec.version_label, spec.build_number)
-                    }
-                    DetectionResult::RejectedOnly { .. } => {
-                        self.send_toast(webview, "Executable rejected (unpacked or modified)", "bad");
-                        "Re-checked: unpacked or modified executable rejected.".to_owned()
-                    }
-                    DetectionResult::NotFound => {
-                        self.send_toast(webview, "No retail CoDOL executable found", "warn");
-                        "Re-checked: no retail CoDOL executable found.".to_owned()
-                    }
-                };
-                self.push_log(webview, msg);
+                let dir = self.game_dir.clone();
+                self.spawn_detect_dir(dir, false, true);
                 self.emit_state(webview);
             }
             InMsg::AutoFindGame => {
-                if let Some(found) = scan_common_game_dirs(&self.build_registry) {
-                    self.set_game_dir(webview, found);
-                    self.send_toast(webview, "Found retail 3.19.26.22 installation", "ok");
-                } else {
-                    self.push_log(webview, "Auto-detect did not find a retail 3.19.26.22 folder in common locations.");
-                    self.send_toast(webview, "No retail install found automatically", "warn");
-                }
+                self.push_log(webview, "Scanning common locations for retail 3.19.26.22...");
+                self.spawn_autofind_game();
                 self.emit_state(webview);
             }
             InMsg::OpenDir { target } => {
@@ -1288,6 +1500,14 @@ impl LauncherState {
                     OpenDirTarget::Game => self.game_dir.clone(),
                     OpenDirTarget::Staging => self.paths.root.clone(),
                     OpenDirTarget::Logs => self.paths.logs_dir.clone(),
+                    OpenDirTarget::Prefix => {
+                        let p = runners::effective_prefix_dir(
+                            &self.prefs.wine,
+                            &self.paths.wine_prefix_dir,
+                        );
+                        let _ = std::fs::create_dir_all(&p);
+                        p
+                    }
                 };
                 if dir.is_dir() {
                     open_dir_in_os(&dir);
@@ -1405,7 +1625,7 @@ impl LauncherState {
                 self.emit_state(webview);
             }
             InMsg::InstallRelease { component } => {
-                if self.busy {
+                if self.ops.is_busy() {
                     self.send_toast(webview, "Another task is already in progress.", "warn");
                     return;
                 }
@@ -1520,6 +1740,140 @@ impl LauncherState {
                 }
                 self.emit_state(webview);
             }
+            InMsg::RefreshRunners => {
+                if !runners::runners_supported() || self.checking_runners {
+                    return;
+                }
+                self.checking_runners = true;
+                self.push_log(webview, "Refreshing Wine/Proton runner catalog...");
+                self.spawn_refresh_runners();
+                self.emit_state(webview);
+            }
+            InMsg::InstallRunner { kind } => {
+                if !runners::runners_supported() {
+                    return;
+                }
+                if self.ops.is_busy() {
+                    self.send_toast(webview, "Another task is already in progress.", "warn");
+                    return;
+                }
+                let Some(rk) = RunnerKind::from_id(&kind) else {
+                    self.send_toast(webview, format!("Unknown runner kind: {kind}"), "bad");
+                    return;
+                };
+                let Some(rel) = self.runner_catalog.get(rk).cloned() else {
+                    self.send_toast(webview, "Refresh catalog first to fetch release metadata.", "warn");
+                    return;
+                };
+                self.spawn_install_runner(webview, rel);
+                self.emit_state(webview);
+            }
+            InMsg::RemoveRunner { id, is_dxvk } => {
+                if !runners::runners_supported() {
+                    return;
+                }
+                if self.ops.is_busy() {
+                    self.send_toast(webview, "Another task is already in progress.", "warn");
+                    return;
+                }
+                self.spawn_remove_runner(webview, id, is_dxvk);
+                self.emit_state(webview);
+            }
+            InMsg::ApplyDxvk => {
+                if !runners::runners_supported() {
+                    return;
+                }
+                if self.ops.is_busy() {
+                    self.send_toast(webview, "Another task is already in progress.", "warn");
+                    return;
+                }
+                self.spawn_apply_dxvk(webview);
+                self.emit_state(webview);
+            }
+            InMsg::ResetPrefix => {
+                if !runners::runners_supported() {
+                    return;
+                }
+                if self.ops.is_busy() || self.running.client || self.running.server {
+                    self.send_toast(
+                        webview,
+                        "Stop running game/server and finish active tasks before resetting prefix.",
+                        "warn",
+                    );
+                    return;
+                }
+                self.spawn_reset_prefix(webview);
+                self.emit_state(webview);
+            }
+            InMsg::SaveWinePrefs { patch } => {
+                if let Some(v) = patch.runner_mode {
+                    self.prefs.wine.runner_mode = v.trim().to_string();
+                }
+                if let Some(v) = patch.prefer_system_wine {
+                    self.prefs.wine.prefer_system_wine = v;
+                }
+                if let Some(v) = patch.custom_wine_bin {
+                    let trimmed = v.trim().to_string();
+                    self.prefs.wine.custom_wine_bin = (!trimmed.is_empty()).then_some(trimmed);
+                }
+                if let Some(v) = patch.custom_prefix {
+                    let trimmed = v.trim().to_string();
+                    self.prefs.wine.custom_prefix = (!trimmed.is_empty()).then_some(trimmed);
+                }
+                if let Some(v) = patch.enable_dxvk {
+                    self.prefs.wine.enable_dxvk = v;
+                }
+                if let Some(v) = patch.esync {
+                    self.prefs.wine.esync = v;
+                }
+                if let Some(v) = patch.fsync {
+                    self.prefs.wine.fsync = v;
+                }
+                self.save_ini_and_prefs(webview);
+                if runners::runners_supported() {
+                    self.spawn_rescan_runner_inventory();
+                }
+                self.emit_state(webview);
+            }
+            InMsg::PickWineBin => {
+                if !runners::runners_supported() {
+                    return;
+                }
+                let proxy = self.proxy.clone();
+                thread::spawn(move || {
+                    if let Some(file) = rfd::FileDialog::new()
+                        .set_title("Select Wine or Proton Executable")
+                        .pick_file()
+                    {
+                        let _ = proxy.send_event(UserEvent::Bg(BgEvent::RunnerPathPicked {
+                            is_prefix: false,
+                            path: file,
+                        }));
+                    }
+                });
+            }
+            InMsg::PickWinePrefix => {
+                if !runners::runners_supported() {
+                    return;
+                }
+                let start = runners::effective_prefix_dir(
+                    &self.prefs.wine,
+                    &self.paths.wine_prefix_dir,
+                );
+                let proxy = self.proxy.clone();
+                thread::spawn(move || {
+                    let mut dlg = rfd::FileDialog::new().set_title("Select Wine Prefix Folder");
+                    if start.is_dir() {
+                        dlg = dlg.set_directory(&start);
+                    }
+                    if let Some(dir) = dlg.pick_folder() {
+                        let _ = proxy.send_event(UserEvent::Bg(BgEvent::RunnerPathPicked {
+                            is_prefix: true,
+                            path: dir,
+                        }));
+                    }
+                });
+            }
         }
     }
 
@@ -1530,7 +1884,7 @@ impl LauncherState {
                 false
             }
             BgEvent::AutoUpdateStarted(comp, version) => {
-                self.busy = true;
+                self.ops.stage += 1;
                 self.push_log(webview, format!("Auto-updating {comp} to {version}..."));
                 self.emit_state(webview);
                 false
@@ -1538,7 +1892,7 @@ impl LauncherState {
             BgEvent::DiscoveryDone(disc) => {
                 self.checking_updates = false;
                 self.discovery = *disc;
-                if !self.busy {
+                if !self.ops.is_busy() && !self.detecting_game {
                     self.status_line = "Ready".to_owned();
                 }
                 self.emit_state(webview);
@@ -1571,7 +1925,7 @@ impl LauncherState {
                 result,
                 relaunch_exe,
             } => {
-                self.busy = false;
+                self.ops.clear(OpKind::Stage);
                 self.installed = load_installed_state(&self.paths.root);
                 match result {
                     Ok(msg) => self.push_log(webview, format!("{component}: {msg}")),
@@ -1603,12 +1957,14 @@ impl LauncherState {
                 false
             }
             BgEvent::LaunchDone {
+                kind,
                 ok,
                 close_after,
                 message,
+                procs,
             } => {
-                self.busy = false;
-                self.running = detect_running_processes();
+                self.ops.clear(kind);
+                self.running = procs;
                 self.push_log(webview, message);
                 self.emit_state(webview);
                 ok && close_after
@@ -1620,14 +1976,112 @@ impl LauncherState {
                 }
                 false
             }
-            BgEvent::StopDone { message, procs } => {
-                self.busy = false;
+            BgEvent::StopDone {
+                kind,
+                message,
+                procs,
+            } => {
+                self.ops.clear(kind);
                 self.running = procs;
                 self.status_line = message.clone();
                 self.send_toast(webview, message, "ok");
                 self.emit_state(webview);
                 false
             }
+            BgEvent::DetectDone {
+                gen,
+                game_dir,
+                detection,
+                save,
+                recheck_toast,
+                autofind_toast,
+            } => {
+                if gen != self.detect_gen {
+                    return false;
+                }
+                self.detecting_game = false;
+                if let (Some(dir), Some(det)) = (game_dir, detection) {
+                    if recheck_toast {
+                        self.game_dir = dir;
+                        self.detection = det;
+                        let msg = match &self.detection {
+                            DetectionResult::Verified { spec, .. } => {
+                                self.send_toast(
+                                    webview,
+                                    format!("Verified retail {}", spec.version_label),
+                                    "ok",
+                                );
+                                format!(
+                                    "Re-checked: verified retail {} ({}).",
+                                    spec.version_label, spec.build_number
+                                )
+                            }
+                            DetectionResult::RejectedOnly { .. } => {
+                                self.send_toast(
+                                    webview,
+                                    "Executable rejected (unpacked or modified)",
+                                    "bad",
+                                );
+                                "Re-checked: unpacked or modified executable rejected.".to_owned()
+                            }
+                            DetectionResult::NotFound => {
+                                self.send_toast(
+                                    webview,
+                                    "No retail CoDOL executable found",
+                                    "warn",
+                                );
+                                "Re-checked: no retail CoDOL executable found.".to_owned()
+                            }
+                        };
+                        self.push_log(webview, msg);
+                    } else if autofind_toast {
+                        self.apply_detected_game_dir(webview, dir, det, save);
+                        self.send_toast(webview, "Found retail 3.19.26.22 installation", "ok");
+                    } else if save {
+                        self.apply_detected_game_dir(webview, dir, det, true);
+                    } else {
+                        self.game_dir = dir;
+                        self.detection = det;
+                        if !self.checking_updates && !self.ops.is_busy() {
+                            self.status_line = "Ready".to_owned();
+                        }
+                    }
+                } else if autofind_toast {
+                    self.push_log(
+                        webview,
+                        "Auto-detect did not find a retail 3.19.26.22 folder in common locations.",
+                    );
+                    self.send_toast(webview, "No retail install found automatically", "warn");
+                }
+                self.emit_state(webview);
+                false
+            }
+            BgEvent::ExportDone { zip_path, result } => {
+                self.ops.clear(OpKind::ExportLogs);
+                match result {
+                    Ok(n) => {
+                        self.status_line =
+                            format!("Exported {n} support log file(s) to {}", zip_path.display());
+                        self.push_log(webview, self.status_line.clone());
+                        self.send_toast(webview, format!("Exported {n} support log(s)"), "ok");
+                        reveal_file_in_os(&zip_path, &self.paths.root);
+                    }
+                    Err(err) => {
+                        self.status_line = format!("Support log export failed: {err}");
+                        self.push_log(webview, self.status_line.clone());
+                        self.send_toast(webview, format!("Export failed: {err}"), "bad");
+                    }
+                }
+                self.emit_state(webview);
+                false
+            }
+            BgEvent::OpAborted(kind) => {
+                self.ops.clear(kind);
+                self.push_log(webview, format!("Background operation ({kind:?}) terminated unexpectedly."));
+                self.emit_state(webview);
+                false
+            }
+            BgEvent::ShutdownReady => true,
             BgEvent::ShortcutDone { target, result } => {
                 match result {
                     Ok(path) => {
@@ -1644,7 +2098,385 @@ impl LauncherState {
                 self.emit_state(webview);
                 false
             }
+            BgEvent::RunnerCatalogDone { catalog, inventory } => {
+                self.checking_runners = false;
+                self.runner_catalog = *catalog;
+                self.runner_inventory = *inventory;
+                self.emit_state(webview);
+                false
+            }
+            BgEvent::RunnerInventoryDone(inv) => {
+                self.runner_inventory = *inv;
+                self.emit_state(webview);
+                false
+            }
+            BgEvent::RunnerProgress(prog) => {
+                send_to_js(
+                    webview,
+                    &OutMsg::RunnerProgress {
+                        kind: prog.kind.id(),
+                        stage: prog.stage.to_string(),
+                        filename: prog.filename,
+                        downloaded: prog.downloaded_bytes,
+                        total: prog.total_bytes,
+                    },
+                );
+                false
+            }
+            BgEvent::RunnerOpDone {
+                ok,
+                message,
+                inventory,
+                cleared_runner_id,
+            } => {
+                self.ops.clear(OpKind::Runner);
+                self.runner_inventory = *inventory;
+                if let Some(removed_id) = cleared_runner_id {
+                    if self.prefs.wine.runner_mode == format!("managed:{removed_id}") {
+                        self.prefs.wine.runner_mode = "auto".to_string();
+                        self.save_ini_and_prefs(webview);
+                    }
+                }
+                self.push_log(webview, message.clone());
+                self.send_toast(webview, message, if ok { "ok" } else { "bad" });
+                self.emit_state(webview);
+                false
+            }
+            BgEvent::RunnerPathPicked { is_prefix, path } => {
+                let text = path.to_string_lossy().into_owned();
+                if is_prefix {
+                    self.prefs.wine.custom_prefix = Some(text);
+                } else {
+                    self.prefs.wine.custom_wine_bin = Some(text);
+                    self.prefs.wine.runner_mode = "custom".to_string();
+                }
+                self.save_ini_and_prefs(webview);
+                self.spawn_rescan_runner_inventory();
+                self.emit_state(webview);
+                false
+            }
         }
+    }
+
+    fn build_runners_payload(&self) -> RunnersPayload {
+        let prefix = runners::effective_prefix_dir(&self.prefs.wine, &self.paths.wine_prefix_dir);
+        let active_summary = match runners::resolve_linux_runner(
+            self.cli.wine.as_deref(),
+            &self.prefs.wine,
+            &self.runner_inventory,
+        ) {
+            Ok(r) => format!("Active: {}", r.label()),
+            Err(_) => "Active: none installed — install Soda below or select System Wine"
+                .to_string(),
+        };
+
+        let mut env_parts = Vec::new();
+        if let Some(sys) = &self.runner_inventory.system_wine {
+            env_parts.push(format!(
+                "System Wine: {}",
+                sys.version.as_deref().unwrap_or("found")
+            ));
+        } else {
+            env_parts.push("System Wine: not installed".to_string());
+        }
+        if let Some(ver) = &self.runner_inventory.prefix_dxvk_version {
+            env_parts.push(format!("Prefix DXVK: {ver}"));
+        } else if !self.runner_inventory.dxvk.is_empty() {
+            env_parts.push("Prefix DXVK: ready (applies on launch)".to_string());
+        } else {
+            env_parts.push("Prefix DXVK: not installed".to_string());
+        }
+        if self.runner_inventory.umu_run.is_some() {
+            env_parts.push("umu-run: available".to_string());
+        } else if self.runner_inventory.steam_sniper_run.is_some() {
+            env_parts.push("Steam Runtime sniper: available".to_string());
+        }
+
+        let mut options = vec![
+            RunnerOptionPayload {
+                value: "auto".to_string(),
+                label: if self.prefs.wine.prefer_system_wine {
+                    "Auto (Prefer System Wine)".to_string()
+                } else {
+                    "Auto (Prefer Managed / Proton)".to_string()
+                },
+            },
+            RunnerOptionPayload {
+                value: "system".to_string(),
+                label: match &self.runner_inventory.system_wine {
+                    Some(sys) => format!(
+                        "System Wine ({})",
+                        sys.version.as_deref().unwrap_or("PATH")
+                    ),
+                    None => "System Wine (not found)".to_string(),
+                },
+            },
+        ];
+        for m in &self.runner_inventory.managed {
+            options.push(RunnerOptionPayload {
+                value: format!("managed:{}", m.id),
+                label: format!("{} — {}", m.kind.display_name(), m.version),
+            });
+        }
+        for ep in &self.runner_inventory.external_protons {
+            options.push(RunnerOptionPayload {
+                value: format!("proton:{}", ep.script.to_string_lossy()),
+                label: format!("{} ({})", ep.name, ep.source),
+            });
+        }
+        options.push(RunnerOptionPayload {
+            value: "custom".to_string(),
+            label: "Custom binary path…".to_string(),
+        });
+
+        let row_for = |kind: RunnerKind| -> RunnerRowPayload {
+            let latest = self.runner_catalog.get(kind);
+            let error = self.runner_catalog.error(kind).map(str::to_owned);
+            let (installed_id, installed_version) = if kind.is_dxvk() {
+                match self.runner_inventory.dxvk.first() {
+                    Some(d) => (Some(d.id.clone()), Some(d.version.clone())),
+                    None => (None, None),
+                }
+            } else {
+                match self
+                    .runner_inventory
+                    .managed
+                    .iter()
+                    .find(|m| m.kind == kind)
+                {
+                    Some(m) => (Some(m.id.clone()), Some(m.version.clone())),
+                    None => (None, None),
+                }
+            };
+            let update_available = match (&installed_id, latest) {
+                (Some(cur), Some(lat)) => cur != &lat.id,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            RunnerRowPayload {
+                kind: kind.id(),
+                installed_id,
+                installed_version,
+                latest_id: latest.map(|l| l.id.clone()),
+                latest_version: latest.map(|l| l.version.clone()),
+                latest_size_bytes: latest.map(|l| l.size_bytes).unwrap_or(0),
+                update_available,
+                error,
+            }
+        };
+
+        RunnersPayload {
+            checking: self.checking_runners,
+            runner_mode: self.prefs.wine.runner_mode.clone(),
+            prefer_system_wine: self.prefs.wine.prefer_system_wine,
+            custom_wine_bin: self.prefs.wine.custom_wine_bin.clone().unwrap_or_default(),
+            custom_prefix: self.prefs.wine.custom_prefix.clone().unwrap_or_default(),
+            default_prefix: prefix.to_string_lossy().into_owned(),
+            enable_dxvk: self.prefs.wine.enable_dxvk,
+            esync: self.prefs.wine.esync,
+            fsync: self.prefs.wine.fsync,
+            active_summary,
+            env_summary: env_parts.join(" | "),
+            prefix_initialized: self.runner_inventory.prefix_initialized,
+            prefix_dxvk_version: self.runner_inventory.prefix_dxvk_version.clone(),
+            dxvk_installed: !self.runner_inventory.dxvk.is_empty(),
+            options,
+            catalog: RunnerCatalogPayload {
+                soda: row_for(RunnerKind::Soda),
+                wine_proton: row_for(RunnerKind::WineProton),
+                ge_proton: row_for(RunnerKind::GeProton),
+                dxvk: row_for(RunnerKind::Dxvk),
+            },
+        }
+    }
+
+    fn spawn_refresh_runners(&self) {
+        let proxy = self.proxy.clone();
+        let runners_dir = self.paths.runners_dir.clone();
+        let prefix = runners::effective_prefix_dir(&self.prefs.wine, &self.paths.wine_prefix_dir);
+        thread::spawn(move || {
+            let inv = runners::scan_local_runners(&runners_dir, &prefix);
+            let _ = proxy.send_event(UserEvent::Bg(BgEvent::RunnerInventoryDone(Box::new(
+                inv.clone(),
+            ))));
+            let cat = runners::fetch_runner_catalog();
+            let inv2 = runners::scan_local_runners(&runners_dir, &prefix);
+            let _ = proxy.send_event(UserEvent::Bg(BgEvent::RunnerCatalogDone {
+                catalog: Box::new(cat),
+                inventory: Box::new(inv2),
+            }));
+        });
+    }
+
+    fn spawn_rescan_runner_inventory(&self) {
+        let proxy = self.proxy.clone();
+        let runners_dir = self.paths.runners_dir.clone();
+        let prefix = runners::effective_prefix_dir(&self.prefs.wine, &self.paths.wine_prefix_dir);
+        thread::spawn(move || {
+            let inv = runners::scan_local_runners(&runners_dir, &prefix);
+            let _ = proxy.send_event(UserEvent::Bg(BgEvent::RunnerInventoryDone(Box::new(inv))));
+        });
+    }
+
+    fn spawn_install_runner(&mut self, webview: &wry::WebView, rel: RunnerRelease) {
+        self.ops.runner = true;
+        self.push_log(
+            webview,
+            format!("Installing {} ({})...", rel.kind.display_name(), rel.version),
+        );
+        let proxy = self.proxy.clone();
+        let runners_dir = self.paths.runners_dir.clone();
+        let downloads_dir = self.paths.downloads_dir.clone();
+        let prefix = runners::effective_prefix_dir(&self.prefs.wine, &self.paths.wine_prefix_dir);
+        let enable_dxvk = self.prefs.wine.enable_dxvk;
+        let prefs = self.prefs.wine.clone();
+        let cli_wine = self.cli.wine.clone();
+        thread::spawn(move || {
+            let mut guard = OpGuard::new(OpKind::Runner, proxy.clone());
+            let p_clone = proxy.clone();
+            let res = runners::install_runner_release(&rel, &runners_dir, &downloads_dir, move |p| {
+                let _ = p_clone.send_event(UserEvent::Bg(BgEvent::RunnerProgress(p)));
+            });
+            let inv = runners::scan_local_runners(&runners_dir, &prefix);
+            let (ok, message) = match res {
+                Ok(dest) => {
+                    let mut msg = format!(
+                        "Installed {} ({}) to {}",
+                        rel.kind.display_name(),
+                        rel.version,
+                        dest.display()
+                    );
+                    if rel.kind.is_dxvk() && enable_dxvk {
+                        if let Some(dxvk) = inv.dxvk.first() {
+                            let wine_bin = runners::resolve_linux_runner(
+                                cli_wine.as_deref(),
+                                &prefs,
+                                &inv,
+                            )
+                            .ok()
+                            .and_then(|r| match r {
+                                runners::ResolvedRunner::Wine { bin, .. } => Some(bin),
+                                runners::ResolvedRunner::Proton { .. } => None,
+                            });
+                            if let Ok(n) =
+                                runners::apply_dxvk_to_prefix(dxvk, &prefix, wine_bin.as_deref())
+                            {
+                                msg = format!(
+                                    "Installed DXVK {} and applied {n} DLLs to prefix.",
+                                    dxvk.version
+                                );
+                            }
+                        }
+                    }
+                    (true, msg)
+                }
+                Err(err) => (false, format!("{} install failed: {err}", rel.kind.display_name())),
+            };
+            let inv_final = runners::scan_local_runners(&runners_dir, &prefix);
+            guard.disarm();
+            let _ = proxy.send_event(UserEvent::Bg(BgEvent::RunnerOpDone {
+                ok,
+                message,
+                inventory: Box::new(inv_final),
+                cleared_runner_id: None,
+            }));
+        });
+    }
+
+    fn spawn_remove_runner(&mut self, webview: &wry::WebView, id: String, is_dxvk: bool) {
+        self.ops.runner = true;
+        self.push_log(webview, format!("Removing runner '{id}'..."));
+        let proxy = self.proxy.clone();
+        let runners_dir = self.paths.runners_dir.clone();
+        let prefix = runners::effective_prefix_dir(&self.prefs.wine, &self.paths.wine_prefix_dir);
+        thread::spawn(move || {
+            let mut guard = OpGuard::new(OpKind::Runner, proxy.clone());
+            let (ok, message, cleared) = match runners::remove_installed_runner(&runners_dir, &id, is_dxvk) {
+                Ok(()) => (true, format!("Removed '{id}'."), (!is_dxvk).then_some(id)),
+                Err(err) => (false, format!("Failed to remove '{id}': {err}"), None),
+            };
+            let inv = runners::scan_local_runners(&runners_dir, &prefix);
+            guard.disarm();
+            let _ = proxy.send_event(UserEvent::Bg(BgEvent::RunnerOpDone {
+                ok,
+                message,
+                inventory: Box::new(inv),
+                cleared_runner_id: cleared,
+            }));
+        });
+    }
+
+    fn spawn_apply_dxvk(&mut self, webview: &wry::WebView) {
+        self.ops.runner = true;
+        self.push_log(webview, "Applying DXVK DLLs to Wine prefix...");
+        let proxy = self.proxy.clone();
+        let runners_dir = self.paths.runners_dir.clone();
+        let prefix = runners::effective_prefix_dir(&self.prefs.wine, &self.paths.wine_prefix_dir);
+        let prefs = self.prefs.wine.clone();
+        let cli_wine = self.cli.wine.clone();
+        thread::spawn(move || {
+            let mut guard = OpGuard::new(OpKind::Runner, proxy.clone());
+            let inv = runners::scan_local_runners(&runners_dir, &prefix);
+            let (ok, message) = match inv.dxvk.first() {
+                Some(dxvk) => {
+                    let wine_bin = runners::resolve_linux_runner(cli_wine.as_deref(), &prefs, &inv)
+                        .ok()
+                        .and_then(|r| match r {
+                            runners::ResolvedRunner::Wine { bin, .. } => Some(bin),
+                            runners::ResolvedRunner::Proton { .. } => None,
+                        });
+                    match runners::apply_dxvk_to_prefix(dxvk, &prefix, wine_bin.as_deref()) {
+                        Ok(n) => (
+                            true,
+                            format!(
+                                "Applied DXVK {} ({n} DLLs) to {}",
+                                dxvk.version,
+                                prefix.display()
+                            ),
+                        ),
+                        Err(err) => (false, format!("DXVK apply failed: {err}")),
+                    }
+                }
+                None => (false, "No DXVK package installed yet.".to_string()),
+            };
+            let inv_after = runners::scan_local_runners(&runners_dir, &prefix);
+            guard.disarm();
+            let _ = proxy.send_event(UserEvent::Bg(BgEvent::RunnerOpDone {
+                ok,
+                message,
+                inventory: Box::new(inv_after),
+                cleared_runner_id: None,
+            }));
+        });
+    }
+
+    fn spawn_reset_prefix(&mut self, webview: &wry::WebView) {
+        self.ops.runner = true;
+        let prefix = runners::effective_prefix_dir(&self.prefs.wine, &self.paths.wine_prefix_dir);
+        self.push_log(webview, format!("Resetting Wine prefix {}...", prefix.display()));
+        let proxy = self.proxy.clone();
+        let runners_dir = self.paths.runners_dir.clone();
+        thread::spawn(move || {
+            let mut guard = OpGuard::new(OpKind::Runner, proxy.clone());
+            let (ok, message) = match runners::reset_prefix(&prefix) {
+                Ok(()) => (
+                    true,
+                    format!(
+                        "Reset Wine prefix {}. It will re-initialize on next launch.",
+                        prefix.display()
+                    ),
+                ),
+                Err(err) => (false, format!("Prefix reset failed: {err}")),
+            };
+            let inv = runners::scan_local_runners(&runners_dir, &prefix);
+            guard.disarm();
+            let _ = proxy.send_event(UserEvent::Bg(BgEvent::RunnerOpDone {
+                ok,
+                message,
+                inventory: Box::new(inv),
+                cleared_runner_id: None,
+            }));
+        });
     }
 }
 
@@ -1693,7 +2525,175 @@ fn component_rel(
     }
 }
 
+fn build_support_logs_zip(
+    paths: &StagingPaths,
+    game_dir: &Path,
+    logs: &[String],
+    zip_path: &Path,
+) -> Result<usize, String> {
+    use std::io::Write;
+    let file = std::fs::File::create(zip_path)
+        .map_err(|e| format!("cannot create {}: {e}", zip_path.display()))?;
+    let mut zip = zip::ZipWriter::new(file);
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let mut count = 0usize;
+
+    // 1. Launcher session log + environment summary
+    let mut header = format!(
+        "r1xo launcher {} ({})\nstaging_root: {}\ngame_dir: {}\n\n",
+        env!("R1_VERSION"),
+        env!("R1_BUILD_CHANNEL"),
+        paths.root.display(),
+        game_dir.display()
+    );
+    for line in logs {
+        header.push_str(line);
+        header.push('\n');
+    }
+    zip.start_file("launcher.log", opts)
+        .map_err(|e| e.to_string())?;
+    zip.write_all(header.as_bytes())
+        .map_err(|e| e.to_string())?;
+    count += 1;
+
+    // 2. Redacted r1xo.ini
+    if let Ok(raw_ini) = std::fs::read_to_string(&paths.ini_path) {
+        let mut redacted = String::new();
+        for line in raw_ini.lines() {
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("password") || lower.contains("rcon") || lower.contains("secret") {
+                if let Some((k, _)) = line.split_once('=') {
+                    redacted.push_str(k.trim_end());
+                    redacted.push_str("=<redacted>\n");
+                    continue;
+                }
+            }
+            redacted.push_str(line);
+            redacted.push('\n');
+        }
+        zip.start_file("r1xo.ini", opts)
+            .map_err(|e| e.to_string())?;
+        zip.write_all(redacted.as_bytes())
+            .map_err(|e| e.to_string())?;
+        count += 1;
+    }
+
+    // 3. Backend log (if present)
+    for candidate in [
+        paths.logs_dir.join("backend.log"),
+        paths.client_dir.join("backend").join("backend.log"),
+    ] {
+        if let Ok(bytes) = std::fs::read(&candidate) {
+            zip.start_file("backend.log", opts)
+                .map_err(|e| e.to_string())?;
+            zip.write_all(&bytes).map_err(|e| e.to_string())?;
+            count += 1;
+            break;
+        }
+    }
+
+    // Previous backend session (rotated by launch.rs at startup)
+    for candidate in [
+        paths.logs_dir.join("backend.log.old"),
+        paths.client_dir.join("backend").join("backend.log.old"),
+    ] {
+        if let Ok(bytes) = std::fs::read(&candidate) {
+            zip.start_file("backend.log.old", opts)
+                .map_err(|e| e.to_string())?;
+            zip.write_all(&bytes).map_err(|e| e.to_string())?;
+            count += 1;
+            break;
+        }
+    }
+
+    // 3a. Backend structured event log (JSONL) and its rotated previous file
+    for fname in ["local-auth.jsonl", "local-auth.jsonl.1"] {
+        let candidate = paths.client_dir.join("backend").join("logs").join(fname);
+        if let Ok(bytes) = std::fs::read(&candidate) {
+            zip.start_file(fname, opts).map_err(|e| e.to_string())?;
+            zip.write_all(&bytes).map_err(|e| e.to_string())?;
+            count += 1;
+        }
+    }
+
+    // 3b. Client session logs (r1xo.log, rotated previous session, proxy/iips logs)
+    for fname in [
+        "r1xo.log",
+        "r1xo.log.old",
+        "r1xo-iips.log",
+        "r1xo-version.log",
+    ] {
+        for candidate in [paths.logs_dir.join(fname), paths.client_dir.join(fname)] {
+            if let Ok(bytes) = std::fs::read(&candidate) {
+                zip.start_file(fname, opts).map_err(|e| e.to_string())?;
+                zip.write_all(&bytes).map_err(|e| e.to_string())?;
+                count += 1;
+                break;
+            }
+        }
+    }
+
+    // 3c. Most recent client crash summary (.txt, not raw .dmp)
+    let dumps_dir = paths.client_dir.join("minidumps");
+    if let Ok(entries) = std::fs::read_dir(&dumps_dir) {
+        let mut newest_txt: Option<(std::time::SystemTime, PathBuf)> = None;
+        for ent in entries.flatten() {
+            let path = ent.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("txt") {
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    if let Ok(mtime) = meta.modified() {
+                        if newest_txt.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+                            newest_txt = Some((mtime, path));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((_, crash_txt)) = newest_txt {
+            if let Ok(bytes) = std::fs::read(&crash_txt) {
+                let name = crash_txt
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("latest-crash.txt");
+                zip.start_file(format!("minidumps/{name}"), opts)
+                    .map_err(|e| e.to_string())?;
+                zip.write_all(&bytes).map_err(|e| e.to_string())?;
+                count += 1;
+            }
+        }
+    }
+
+    // 4. Most recent server qconsole.log (if present under server/data/home/)
+    let home_dir = paths.server_dir.join("data").join("home");
+    if let Ok(entries) = std::fs::read_dir(&home_dir) {
+        let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+        for ent in entries.flatten() {
+            let candidate = ent.path().join("main").join("qconsole.log");
+            if let Ok(meta) = std::fs::metadata(&candidate) {
+                if let Ok(mtime) = meta.modified() {
+                    if newest.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+                        newest = Some((mtime, candidate));
+                    }
+                }
+            }
+        }
+        if let Some((_, qlog)) = newest {
+            if let Ok(bytes) = std::fs::read(&qlog) {
+                zip.start_file("qconsole.log", opts)
+                    .map_err(|e| e.to_string())?;
+                zip.write_all(&bytes).map_err(|e| e.to_string())?;
+                count += 1;
+            }
+        }
+    }
+
+    zip.finish().map_err(|e| e.to_string())?;
+    Ok(count)
+}
+
 fn run_stage_job(proxy: &EventLoopProxy<UserEvent>, staging_root: &Path, rel: &ReleaseInfo) {
+    let mut guard = OpGuard::new(OpKind::Stage, proxy.clone());
     let mut relaunch_exe: Option<PathBuf> = None;
     let msg = if rel.component == Component::Launcher {
         match apply_launcher_self_update(staging_root, rel, |prog| {
@@ -1728,6 +2728,7 @@ fn run_stage_job(proxy: &EventLoopProxy<UserEvent>, staging_root: &Path, rel: &R
             Err(err) => Err(err.to_string()),
         }
     };
+    guard.disarm();
     let _ = proxy.send_event(UserEvent::Bg(BgEvent::StageDone {
         component: rel.component,
         result: msg,
@@ -2015,11 +3016,26 @@ pub fn run_gui(cli: CliArgs, paths: StagingPaths) -> Result<(), String> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                let _ = state.prefs.save(&state.paths.launcher_json);
-                if !detect_running_processes().client {
-                    let _ = stop_local_backend();
+                if state.closing {
+                    return;
                 }
-                *control_flow = ControlFlow::Exit;
+                let _ = state.prefs.save(&state.paths.launcher_json);
+                if state.running.client || !is_backend_likely_running() {
+                    *control_flow = ControlFlow::Exit;
+                } else {
+                    // Hide immediately and stop the local backend off the UI thread so the
+                    // window never stalls with "Not Responding" while ports release.
+                    state.closing = true;
+                    window.set_visible(false);
+                    let proxy = state.proxy.clone();
+                    let client_dir = state.paths.client_dir.clone();
+                    thread::spawn(move || {
+                        if !detect_running_processes().client {
+                            let _ = stop_local_backend_in(Some(&client_dir));
+                        }
+                        let _ = proxy.send_event(UserEvent::Bg(BgEvent::ShutdownReady));
+                    });
+                }
             }
             Event::UserEvent(UserEvent::Ipc(raw)) => {
                 state.handle_ipc(&window, &webview, &raw);

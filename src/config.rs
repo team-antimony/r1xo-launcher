@@ -40,6 +40,42 @@ pub struct LauncherPrefs {
     pub show_button_labels: bool,
     pub window_width: Option<u32>,
     pub window_height: Option<u32>,
+    pub wine: WinePrefs,
+}
+
+/// Linux Wine/Proton runner and DXVK preferences stored in `<staging>/launcher.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct WinePrefs {
+    /// Active runner selection:
+    /// `"auto"` | `"system"` | `"managed:<id>"` | `"proton:<path>"` | `"custom"`.
+    pub runner_mode: String,
+    /// In `"auto"` mode, prefer system Wine over managed/Steam runners.
+    pub prefer_system_wine: bool,
+    /// Explicit Wine/Proton binary path when `runner_mode == "custom"`.
+    pub custom_wine_bin: Option<String>,
+    /// Optional WINEPREFIX / compatdata override (defaults to `<staging>/prefix`).
+    pub custom_prefix: Option<String>,
+    /// Deploy & enable managed DXVK DLLs for Wine/Soda runners (ignored for Proton).
+    pub enable_dxvk: bool,
+    /// Enable Wine Esync (`WINEESYNC=1`).
+    pub esync: bool,
+    /// Enable Wine Fsync (`WINEFSYNC=1`).
+    pub fsync: bool,
+}
+
+impl Default for WinePrefs {
+    fn default() -> Self {
+        Self {
+            runner_mode: "auto".to_string(),
+            prefer_system_wine: false,
+            custom_wine_bin: None,
+            custom_prefix: None,
+            enable_dxvk: true,
+            esync: true,
+            fsync: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -61,6 +97,7 @@ impl Default for LauncherPrefs {
             show_button_labels: false,
             window_width: None,
             window_height: None,
+            wine: WinePrefs::default(),
         }
     }
 }
@@ -729,6 +766,15 @@ foo=bar
             show_button_labels: true,
             window_width: Some(720),
             window_height: Some(680),
+            wine: WinePrefs {
+                runner_mode: "managed:soda-11.0-39-experimental".to_string(),
+                prefer_system_wine: true,
+                custom_wine_bin: Some("/usr/bin/wine".to_string()),
+                custom_prefix: Some("/home/deck/.local/share/r1xo/prefix".to_string()),
+                enable_dxvk: true,
+                esync: true,
+                fsync: false,
+            },
         };
         prefs.save(&path).expect("save prefs");
         let loaded = LauncherPrefs::load_or_default(&path);

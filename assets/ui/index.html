@@ -102,6 +102,11 @@
       <symbol id="ic-chevron-up" viewBox="0 0 24 24">
         <polyline points="18 15 12 9 6 15" />
       </symbol>
+      <symbol id="ic-layers" viewBox="0 0 24 24">
+        <polygon points="12 2 2 7 12 12 22 7 12 2" />
+        <polyline points="2 17 12 22 22 17" />
+        <polyline points="2 12 12 17 22 12" />
+      </symbol>
     </defs>
   </svg>
 
@@ -127,6 +132,10 @@
         <button type="button" class="tab-btn" data-tab="settings" role="tab" aria-selected="false" title="Settings (Ctrl+3)">
           <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-sliders" /></svg>
           <span>Settings</span>
+        </button>
+        <button type="button" id="tab-runners" class="tab-btn hidden" data-tab="runners" role="tab" aria-selected="false" title="Wine Runners (Ctrl+4)">
+          <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-layers" /></svg>
+          <span>Runners</span>
         </button>
       </nav>
     </header>
@@ -508,6 +517,181 @@
             </div>
 
             <div id="wcag-warnings" class="wcag-box hidden"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- RUNNERS VIEW (Linux only; stays hidden on Windows/macOS) -->
+      <section id="view-runners" class="view hidden" role="tabpanel" aria-label="Wine Runners">
+        <div class="view-inner">
+          <div class="card">
+            <div class="row-between section-head">
+              <h2 class="section-title">Compatibility Runner &amp; Prefix</h2>
+              <span id="runner-active-badge" class="badge badge-blue">Checking…</span>
+            </div>
+            <div class="settings-grid">
+              <label class="field-label" for="runner-select">Active Runner</label>
+              <select id="runner-select" class="input"></select>
+
+              <span class="field-label">Auto Selection</span>
+              <div class="checks-wrap">
+                <label class="check-label">
+                  <input type="checkbox" id="runner-prefer-system" />
+                  <span>Prefer system Wine in Auto mode</span>
+                </label>
+              </div>
+
+              <label id="runner-custom-label" class="field-label hidden" for="runner-custom-bin">Custom Binary</label>
+              <div id="runner-custom-row" class="row-gap-sm hidden">
+                <input type="text" id="runner-custom-bin" class="input mono" placeholder="/path/to/wine or /path/to/proton" autocomplete="off" spellcheck="false" />
+                <button type="button" id="btn-pick-wine-bin" class="btn btn-outline btn-icon" title="Browse for Wine or Proton binary" aria-label="Browse for Wine or Proton binary">
+                  <svg class="ic" aria-hidden="true"><use href="#ic-folder" /></svg>
+                  <span class="icon-label">Browse</span>
+                </button>
+              </div>
+
+              <label class="field-label" for="runner-prefix">Wine Prefix</label>
+              <div class="row-gap-sm">
+                <input type="text" id="runner-prefix" class="input mono" placeholder="Default (~/.local/share/r1xo/prefix)" autocomplete="off" spellcheck="false" />
+                <button type="button" id="btn-pick-prefix" class="btn btn-outline btn-icon" title="Choose custom Wine prefix folder" aria-label="Choose custom Wine prefix folder">
+                  <svg class="ic" aria-hidden="true"><use href="#ic-folder" /></svg>
+                  <span class="icon-label">Browse</span>
+                </button>
+                <button type="button" id="btn-open-prefix" class="btn btn-ghost btn-icon" title="Open Wine prefix folder" aria-label="Open Wine prefix folder">
+                  <svg class="ic" aria-hidden="true"><use href="#ic-external" /></svg>
+                  <span class="icon-label">Open</span>
+                </button>
+                <button type="button" id="btn-reset-prefix" class="btn btn-ghost btn-icon btn-danger-hover" title="Reset Wine prefix" aria-label="Reset Wine prefix">
+                  <svg class="ic" aria-hidden="true"><use href="#ic-trash" /></svg>
+                  <span class="icon-label">Reset</span>
+                </button>
+              </div>
+
+              <span class="field-label">Runtime Options</span>
+              <div class="checks-wrap">
+                <label class="check-label"><input type="checkbox" id="runner-dxvk" /><span>Enable DXVK (Direct3D 9/10/11 → Vulkan)</span></label>
+                <label class="check-label"><input type="checkbox" id="runner-esync" /><span>Esync</span></label>
+                <label class="check-label"><input type="checkbox" id="runner-fsync" /><span>Fsync</span></label>
+              </div>
+            </div>
+            <div class="master-line">
+              <span id="runner-env-summary" class="mono tabular">Detecting Linux Wine/Proton environment…</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="row-between section-head">
+              <h2 class="section-title">Managed Runners &amp; DXVK</h2>
+              <button type="button" id="btn-refresh-runners" class="btn btn-outline btn-sm" title="Refresh runner catalog">
+                <svg id="ic-refresh-runners" class="ic ic-sm" aria-hidden="true"><use href="#ic-refresh" /></svg>
+                <span id="btn-refresh-runners-label">Refresh</span>
+              </button>
+            </div>
+
+            <div class="release-list">
+              <div class="release-row">
+                <div class="release-info">
+                  <div class="row-gap wrap">
+                    <strong class="release-name">Wine-Proton WoW64 (Kron4ek)</strong>
+                    <span class="badge badge-ok">Recommended · Pure WoW64</span>
+                  </div>
+                  <div id="run-wine_proton-meta" class="release-meta mono tabular">Installed: none | Latest: checking…</div>
+                  <div id="run-wine_proton-error" class="release-error hidden"></div>
+                  <div id="run-wine_proton-prog-wrap" class="prog-wrap hidden">
+                    <progress id="run-wine_proton-prog" class="progress" value="0" max="100"></progress>
+                    <span id="run-wine_proton-prog-text" class="prog-text mono tabular"></span>
+                  </div>
+                </div>
+                <div class="release-actions">
+                  <button type="button" id="btn-install-wine_proton" class="btn btn-primary btn-sm">
+                    <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-download" /></svg>
+                    <span class="btn-label">Install</span>
+                  </button>
+                  <button type="button" id="btn-remove-wine_proton" class="btn btn-ghost btn-icon btn-danger-hover hidden" title="Remove installed Wine-Proton runner" aria-label="Remove installed Wine-Proton runner">
+                    <svg class="ic" aria-hidden="true"><use href="#ic-trash" /></svg>
+                    <span class="icon-label">Remove</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="release-row">
+                <div class="release-info">
+                  <div class="row-gap wrap">
+                    <strong class="release-name">Soda (Bottles Wine)</strong>
+                    <span class="badge badge-blue">Requires 32-bit multilib</span>
+                  </div>
+                  <div id="run-soda-meta" class="release-meta mono tabular">Installed: none | Latest: checking…</div>
+                  <div id="run-soda-error" class="release-error hidden"></div>
+                  <div id="run-soda-prog-wrap" class="prog-wrap hidden">
+                    <progress id="run-soda-prog" class="progress" value="0" max="100"></progress>
+                    <span id="run-soda-prog-text" class="prog-text mono tabular"></span>
+                  </div>
+                </div>
+                <div class="release-actions">
+                  <button type="button" id="btn-install-soda" class="btn btn-primary btn-sm">
+                    <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-download" /></svg>
+                    <span class="btn-label">Install</span>
+                  </button>
+                  <button type="button" id="btn-remove-soda" class="btn btn-ghost btn-icon btn-danger-hover hidden" title="Remove installed Soda runner" aria-label="Remove installed Soda runner">
+                    <svg class="ic" aria-hidden="true"><use href="#ic-trash" /></svg>
+                    <span class="icon-label">Remove</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="release-row">
+                <div class="release-info">
+                  <div class="row-gap wrap">
+                    <strong class="release-name">GE-Proton (GloriousEggroll)</strong>
+                    <span class="badge badge-blue">Bundles DXVK</span>
+                  </div>
+                  <div id="run-ge_proton-meta" class="release-meta mono tabular">Installed: none | Latest: checking…</div>
+                  <div id="run-ge_proton-error" class="release-error hidden"></div>
+                  <div id="run-ge_proton-prog-wrap" class="prog-wrap hidden">
+                    <progress id="run-ge_proton-prog" class="progress" value="0" max="100"></progress>
+                    <span id="run-ge_proton-prog-text" class="prog-text mono tabular"></span>
+                  </div>
+                </div>
+                <div class="release-actions">
+                  <button type="button" id="btn-install-ge_proton" class="btn btn-primary btn-sm">
+                    <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-download" /></svg>
+                    <span class="btn-label">Install</span>
+                  </button>
+                  <button type="button" id="btn-remove-ge_proton" class="btn btn-ghost btn-icon btn-danger-hover hidden" title="Remove installed GE-Proton runner" aria-label="Remove installed GE-Proton runner">
+                    <svg class="ic" aria-hidden="true"><use href="#ic-trash" /></svg>
+                    <span class="icon-label">Remove</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="release-row">
+                <div class="release-info">
+                  <div class="row-gap wrap">
+                    <strong class="release-name">DXVK (Direct3D 9/10/11 → Vulkan)</strong>
+                    <span class="badge badge-ok">For Soda / Wine</span>
+                  </div>
+                  <div id="run-dxvk-meta" class="release-meta mono tabular">Installed: none | Latest: checking…</div>
+                  <div id="run-dxvk-error" class="release-error hidden"></div>
+                  <div id="run-dxvk-prog-wrap" class="prog-wrap hidden">
+                    <progress id="run-dxvk-prog" class="progress" value="0" max="100"></progress>
+                    <span id="run-dxvk-prog-text" class="prog-text mono tabular"></span>
+                  </div>
+                </div>
+                <div class="release-actions">
+                  <button type="button" id="btn-install-dxvk" class="btn btn-primary btn-sm">
+                    <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-download" /></svg>
+                    <span class="btn-label">Install</span>
+                  </button>
+                  <button type="button" id="btn-apply-dxvk" class="btn btn-outline btn-sm hidden" title="Install/reapply DXVK DLLs into active Wine prefix">
+                    <span>Apply</span>
+                  </button>
+                  <button type="button" id="btn-remove-dxvk" class="btn btn-ghost btn-icon btn-danger-hover hidden" title="Remove installed DXVK package" aria-label="Remove installed DXVK package">
+                    <svg class="ic" aria-hidden="true"><use href="#ic-trash" /></svg>
+                    <span class="icon-label">Remove</span>
+                  </button>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </section>

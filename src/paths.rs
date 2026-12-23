@@ -16,6 +16,8 @@ pub struct StagingPaths {
     pub themes_dir: PathBuf,
     pub downloads_dir: PathBuf,
     pub logs_dir: PathBuf,
+    pub runners_dir: PathBuf,
+    pub wine_prefix_dir: PathBuf,
     pub launcher_json: PathBuf,
     pub ini_path: PathBuf,
     pub profiles_dir: PathBuf,
@@ -97,6 +99,8 @@ impl StagingPaths {
             themes_dir: root.join("themes"),
             downloads_dir: root.join("downloads"),
             logs_dir: root.join("logs"),
+            runners_dir: root.join("runners"),
+            wine_prefix_dir: root.join("prefix"),
             launcher_json: root.join("launcher.json"),
             ini_path: root.join("r1xo.ini"),
             profiles_dir: root.join("profiles"),
@@ -133,6 +137,11 @@ impl StagingPaths {
             &self.profiles_dir,
         ] {
             fs::create_dir_all(dir)?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            fs::create_dir_all(&self.runners_dir)?;
+            fs::create_dir_all(&self.wine_prefix_dir)?;
         }
         Ok(())
     }
