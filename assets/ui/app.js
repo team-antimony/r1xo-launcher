@@ -6,10 +6,14 @@
 
   let deleteArmed = false;
   let deleteArmTimer = null;
+  let resetPrefixArmed = false;
+  let resetPrefixTimer = null;
   let toastTimer = null;
   let lastBusy = false;
   let clientRunning = false;
   let serverRunning = false;
+  let runnersSupported = false;
+  let installedRunnerIds = {};
 
   function post(msg) {
     if (window.ipc && typeof window.ipc.postMessage === "function") {
@@ -43,6 +47,7 @@
 
   // ---- Tabs ----
   function switchTab(target) {
+    if (target === "runners" && !runnersSupported) return;
     document.querySelectorAll(".tab-btn").forEach((b) => {
       const active = b.dataset.tab === target;
       b.classList.toggle("active", active);
@@ -65,6 +70,7 @@
       if (e.key === "1") { e.preventDefault(); switchTab("play"); return; }
       if (e.key === "2") { e.preventDefault(); switchTab("releases"); return; }
       if (e.key === "3") { e.preventDefault(); switchTab("settings"); return; }
+      if (e.key === "4" && runnersSupported) { e.preventDefault(); switchTab("runners"); return; }
       // Prevent accidental browser print/save dialogs
       if (e.key === "p" || e.key === "P" || e.key === "s" || e.key === "S") {
         e.preventDefault();
@@ -76,6 +82,8 @@
       const activeTab = document.querySelector(".tab-btn.active")?.dataset.tab;
       if (activeTab === "releases") {
         post({ type: "check_updates" });
+      } else if (activeTab === "runners" && runnersSupported) {
+        post({ type: "refresh_runners" });
       } else {
         post({ type: "recheck_game" });
       }
@@ -233,6 +241,77 @@
   $("btn-export-logs").addEventListener("click", () => post({ type: "export_support_logs" }));
   $("btn-shortcut-desktop").addEventListener("click", () => post({ type: "create_shortcut", target: "desktop" }));
   $("btn-shortcut-start-menu").addEventListener("click", () => post({ type: "create_shortcut", target: "start_menu" }));
+
+  // ---- Linux Wine Runners & DXVK Controls ----
+  function emitWinePrefs() {
+    post({
+      type: "save_wine_prefs",
+      patch: {
+        runner_mode: $("runner-select").value,
+        prefer_system_wine: $("runner-prefer-system").checked,
+        custom_wine_bin: $("runner-custom-bin").value.trim(),
+        custom_prefix: $("runner-prefix").value.trim(),
+        enable_dxvk: $("runner-dxvk").checked,
+        esync: $("runner-esync").checked,
+        fsync: $("runner-fsync").checked,
+      },
+    });
+  }
+
+  [
+    "runner-select",
+    "runner-prefer-system",
+    "runner-custom-bin",
+    "runner-prefix",
+    "runner-dxvk",
+    "runner-esync",
+    "runner-fsync",
+  ].forEach((id) => {
+    const el = $(id);
+    if (el) el.addEventListener("change", emitWinePrefs);
+  });
+
+  $("btn-pick-wine-bin")?.addEventListener("click", () => post({ type: "pick_wine_bin" }));
+  $("btn-pick-prefix")?.addEventListener("click", () => post({ type: "pick_wine_prefix" }));
+  $("btn-open-prefix")?.addEventListener("click", () => post({ type: "open_dir", target: "prefix" }));
+  $("btn-refresh-runners")?.addEventListener("click", () => post({ type: "refresh_runners" }));
+  $("btn-apply-dxvk")?.addEventListener("click", () => post({ type: "apply_dxvk" }));
+
+  const RESET_PREFIX_SVG = '<svg class="ic" aria-hidden="true"><use href="#ic-trash" /></svg><span class="icon-label">Reset</span>';
+  function resetPrefixArm() {
+    resetPrefixArmed = false;
+    clearTimeout(resetPrefixTimer);
+    const btn = $("btn-reset-prefix");
+    if (btn) {
+      btn.innerHTML = RESET_PREFIX_SVG;
+      btn.classList.remove("btn-danger-confirm");
+    }
+  }
+  $("btn-reset-prefix")?.addEventListener("click", () => {
+    if (!resetPrefixArmed) {
+      resetPrefixArmed = true;
+      const btn = $("btn-reset-prefix");
+      btn.textContent = "Confirm?";
+      btn.classList.add("btn-danger-confirm");
+      clearTimeout(resetPrefixTimer);
+      resetPrefixTimer = setTimeout(resetPrefixArm, 3500);
+      return;
+    }
+    resetPrefixArm();
+    post({ type: "reset_prefix" });
+  });
+
+  ["soda", "wine_proton", "ge_proton", "dxvk"].forEach((kind) => {
+    $(`btn-install-${kind}`)?.addEventListener("click", () => {
+      post({ type: "install_runner", kind });
+    });
+    $(`btn-remove-${kind}`)?.addEventListener("click", () => {
+      const id = installedRunnerIds[kind];
+      if (id) {
+        post({ type: "remove_runner", id, is_dxvk: kind === "dxvk" });
+      }
+    });
+  });
 
   // ---- Log Drawer ----
   $("btn-toggle-log").addEventListener("click", () => {
@@ -411,8 +490,49 @@
     }
   }
 
+  function renderRunnerRow(kind, row, busy) {
+    const meta = $(`run-${kind}-meta`);
+    const errEl = $(`run-${kind}-error`);
+    const installBtn = $(`btn-install-${kind}`);
+    const removeBtn = $(`btn-remove-${kind}`);
+    if (!meta || !installBtn) return;
+
+    installedRunnerIds[kind] = row.installed_id || null;
+    const inst = row.installed_version || "none";
+    const sizeText = row.latest_size_bytes > 0 ? ` (${formatBytes(row.latest_size_bytes)})` : "";
+    const lat = row.latest_version ? `${row.latest_version}${sizeText}` : (row.error ? "unavailable" : "checking…");
+    meta.textContent = `Installed: ${inst} | Latest: ${lat}`;
+
+    if (!row.latest_version && row.error) {
+      errEl.textContent = row.error;
+      errEl.classList.remove("hidden");
+    } else {
+      errEl.classList.add("hidden");
+    }
+
+    const labelEl = installBtn.querySelector(".btn-label");
+    const labelText = !row.installed_version
+      ? "Install"
+      : row.update_available
+        ? "Update"
+        : "Reinstall";
+    if (labelEl) labelEl.textContent = labelText;
+    installBtn.disabled = busy || !row.latest_version;
+
+    if (removeBtn) {
+      removeBtn.classList.toggle("hidden", !row.installed_id);
+      removeBtn.disabled = busy;
+    }
+  }
+
   function applyState(s) {
     lastBusy = Boolean(s.busy);
+    runnersSupported = Boolean(s.runners_supported);
+    $("tab-runners")?.classList.toggle("hidden", !runnersSupported);
+    $("view-runners")?.classList.toggle("hidden", !runnersSupported);
+    if (!runnersSupported && document.querySelector(".tab-btn.active")?.dataset.tab === "runners") {
+      switchTab("play");
+    }
     $("hdr-version").textContent = `${s.version} (${s.channel})`;
     const statusLine = s.status_line || "Ready";
     const isBusy = Boolean(s.busy || s.checking_updates);
@@ -582,6 +702,64 @@
       $("master-status").textContent = s.checking_updates ? "Master: checking…" : "Master: unavailable";
       footerMaster.classList.add("hidden");
     }
+
+    // Linux Wine Runners & DXVK
+    if (runnersSupported && s.runners) {
+      const rn = s.runners;
+      const sel = $("runner-select");
+      if (sel && document.activeElement !== sel) {
+        sel.innerHTML = "";
+        (rn.options || []).forEach((o) => {
+          const opt = document.createElement("option");
+          opt.value = o.value;
+          opt.textContent = o.label;
+          opt.selected = o.value === rn.runner_mode;
+          sel.appendChild(opt);
+        });
+      }
+      const isCustom = rn.runner_mode === "custom";
+      $("runner-custom-label")?.classList.toggle("hidden", !isCustom);
+      $("runner-custom-row")?.classList.toggle("hidden", !isCustom);
+      setValueSafe($("runner-custom-bin"), rn.custom_wine_bin || "");
+      setValueSafe($("runner-prefix"), rn.custom_prefix || "");
+      if ($("runner-prefix")) {
+        $("runner-prefix").placeholder = `Default (${rn.default_prefix})`;
+      }
+      if ($("runner-prefer-system")) $("runner-prefer-system").checked = Boolean(rn.prefer_system_wine);
+      if ($("runner-dxvk")) $("runner-dxvk").checked = Boolean(rn.enable_dxvk);
+      if ($("runner-esync")) $("runner-esync").checked = Boolean(rn.esync);
+      if ($("runner-fsync")) $("runner-fsync").checked = Boolean(rn.fsync);
+
+      const badge = $("runner-active-badge");
+      if (badge) {
+        badge.textContent = rn.active_summary || "No runner";
+        badge.className = rn.active_summary?.includes("none installed") ? "badge badge-warn" : "badge badge-ok";
+      }
+      if ($("runner-env-summary")) {
+        $("runner-env-summary").textContent = rn.env_summary || "";
+      }
+
+      const refBtn = $("btn-refresh-runners");
+      if (refBtn) refBtn.disabled = Boolean(rn.checking || lastBusy);
+      if ($("btn-refresh-runners-label")) {
+        $("btn-refresh-runners-label").textContent = rn.checking ? "Refreshing…" : "Refresh";
+      }
+      $("ic-refresh-runners")?.classList.toggle("ic-spin", Boolean(rn.checking));
+
+      const applyDxvk = $("btn-apply-dxvk");
+      if (applyDxvk) {
+        applyDxvk.classList.toggle("hidden", !rn.dxvk_installed);
+        applyDxvk.disabled = lastBusy;
+      }
+      const resetBtn = $("btn-reset-prefix");
+      if (resetBtn) resetBtn.disabled = lastBusy || clientRunning || serverRunning;
+
+      const cat = rn.catalog || {};
+      if (cat.soda) renderRunnerRow("soda", cat.soda, lastBusy);
+      if (cat.wine_proton) renderRunnerRow("wine_proton", cat.wine_proton, lastBusy);
+      if (cat.ge_proton) renderRunnerRow("ge_proton", cat.ge_proton, lastBusy);
+      if (cat.dxvk) renderRunnerRow("dxvk", cat.dxvk, lastBusy);
+    }
   }
 
   window.__r1xoReceive = (msg) => {
@@ -614,6 +792,24 @@
         } else {
           prog.removeAttribute("value");
           text.textContent = msg.downloaded > 0 ? `${msg.stage} (${formatBytes(msg.downloaded)})` : msg.stage;
+        }
+      }
+    } else if (msg.type === "runner_progress") {
+      const wrap = $(`run-${msg.kind}-prog-wrap`);
+      const prog = $(`run-${msg.kind}-prog`);
+      const text = $(`run-${msg.kind}-prog-text`);
+      if (!wrap || !prog || !text) return;
+      if (msg.stage === "Complete") {
+        wrap.classList.add("hidden");
+      } else {
+        wrap.classList.remove("hidden");
+        if (msg.total && msg.total > 0 && msg.stage === "Downloading") {
+          const pct = Math.min(100, Math.round((msg.downloaded * 100) / msg.total));
+          prog.value = pct;
+          text.textContent = `${msg.stage} ${pct}% (${formatBytes(msg.downloaded)} / ${formatBytes(msg.total)})`;
+        } else {
+          prog.removeAttribute("value");
+          text.textContent = msg.stage;
         }
       }
     }

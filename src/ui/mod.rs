@@ -34,6 +34,9 @@ use crate::releases::{
     InstalledComponent, InstalledState, MasterMetadata, ReleaseChannel, ReleaseInfo,
     VerificationReport,
 };
+use crate::runners::{
+    self, LocalRunnerInventory, RunnerCatalog, RunnerKind, RunnerProgress, RunnerRelease,
+};
 use crate::shortcuts::{create_shortcut, ShortcutTarget};
 use crate::theme::{Density, HexColor, ThemePack, ThemeRegistry};
 
@@ -57,6 +60,7 @@ enum OpKind {
     StopServer,
     Stage,
     ExportLogs,
+    Runner,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -67,6 +71,7 @@ struct InFlightOps {
     stop_server: bool,
     stage: u32,
     export_logs: bool,
+    runner: bool,
 }
 
 impl InFlightOps {
@@ -76,6 +81,7 @@ impl InFlightOps {
             || self.stop_client
             || self.stop_server
             || self.stage > 0
+            || self.runner
     }
 
     fn clear(&mut self, kind: OpKind) {
@@ -86,6 +92,7 @@ impl InFlightOps {
             OpKind::StopServer => self.stop_server = false,
             OpKind::Stage => self.stage = self.stage.saturating_sub(1),
             OpKind::ExportLogs => self.export_logs = false,
+            OpKind::Runner => self.runner = false,
         }
     }
 }
@@ -166,6 +173,22 @@ enum BgEvent {
         target: ShortcutTarget,
         result: Result<PathBuf, String>,
     },
+    RunnerCatalogDone {
+        catalog: Box<RunnerCatalog>,
+        inventory: Box<LocalRunnerInventory>,
+    },
+    RunnerInventoryDone(Box<LocalRunnerInventory>),
+    RunnerProgress(RunnerProgress),
+    RunnerOpDone {
+        ok: bool,
+        message: String,
+        inventory: Box<LocalRunnerInventory>,
+        cleared_runner_id: Option<String>,
+    },
+    RunnerPathPicked {
+        is_prefix: bool,
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -190,6 +213,7 @@ enum OpenDirTarget {
     Game,
     Staging,
     Logs,
+    Prefix,
 }
 
 #[derive(Debug, Deserialize)]
@@ -222,6 +246,26 @@ enum InMsg {
     },
     ResetTheme,
     SaveCustomTheme { id: String },
+    RefreshRunners,
+    InstallRunner { kind: String },
+    RemoveRunner { id: String, is_dxvk: bool },
+    ApplyDxvk,
+    ResetPrefix,
+    SaveWinePrefs { patch: Box<WinePrefsPatch> },
+    PickWineBin,
+    PickWinePrefix,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct WinePrefsPatch {
+    runner_mode: Option<String>,
+    prefer_system_wine: Option<bool>,
+    custom_wine_bin: Option<String>,
+    custom_prefix: Option<String>,
+    enable_dxvk: Option<bool>,
+    esync: Option<bool>,
+    fsync: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -285,12 +329,21 @@ enum OutMsg {
         downloaded: u64,
         total: Option<u64>,
     },
+    RunnerProgress {
+        kind: &'static str,
+        stage: String,
+        filename: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
 }
 
 #[derive(Debug, Serialize)]
 struct StatePayload {
     version: &'static str,
     channel: &'static str,
+    platform: &'static str,
+    runners_supported: bool,
     busy: bool,
     checking_updates: bool,
     status_line: String,
@@ -304,11 +357,58 @@ struct StatePayload {
     prefs: PrefsPayload,
     detection: DetectionPayload,
     releases: ReleasesPayload,
+    runners: Option<RunnersPayload>,
     themes: Vec<ThemeSummary>,
     active_theme_css: String,
     theme_dark: bool,
     has_theme_overrides: bool,
     wcag_warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct RunnersPayload {
+    checking: bool,
+    runner_mode: String,
+    prefer_system_wine: bool,
+    custom_wine_bin: String,
+    custom_prefix: String,
+    default_prefix: String,
+    enable_dxvk: bool,
+    esync: bool,
+    fsync: bool,
+    active_summary: String,
+    env_summary: String,
+    prefix_initialized: bool,
+    prefix_dxvk_version: Option<String>,
+    dxvk_installed: bool,
+    options: Vec<RunnerOptionPayload>,
+    catalog: RunnerCatalogPayload,
+}
+
+#[derive(Debug, Serialize)]
+struct RunnerOptionPayload {
+    value: String,
+    label: String,
+}
+
+#[derive(Debug, Serialize)]
+struct RunnerCatalogPayload {
+    soda: RunnerRowPayload,
+    wine_proton: RunnerRowPayload,
+    ge_proton: RunnerRowPayload,
+    dxvk: RunnerRowPayload,
+}
+
+#[derive(Debug, Serialize)]
+struct RunnerRowPayload {
+    kind: &'static str,
+    installed_id: Option<String>,
+    installed_version: Option<String>,
+    latest_id: Option<String>,
+    latest_version: Option<String>,
+    latest_size_bytes: u64,
+    update_available: bool,
+    error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -433,6 +533,9 @@ struct LauncherState {
     master_meta: Option<MasterMetadata>,
     client_verify: Option<VerificationReport>,
     server_verify: Option<VerificationReport>,
+    runner_catalog: RunnerCatalog,
+    runner_inventory: LocalRunnerInventory,
+    checking_runners: bool,
 
     ops: InFlightOps,
     checking_updates: bool,
@@ -555,6 +658,9 @@ impl LauncherState {
             master_meta,
             client_verify: None,
             server_verify: None,
+            runner_catalog: RunnerCatalog::default(),
+            runner_inventory: LocalRunnerInventory::default(),
+            checking_runners: runners::runners_supported(),
             ops: InFlightOps::default(),
             checking_updates: true,
             detecting_game: true,
@@ -568,6 +674,9 @@ impl LauncherState {
 
         state.spawn_initial_detect();
         state.spawn_refresh_all(true);
+        if runners::runners_supported() {
+            state.spawn_refresh_runners();
+        }
         state.spawn_process_watcher();
         state
     }
@@ -998,6 +1107,9 @@ impl LauncherState {
                 .collect(),
             wine_bin: self.cli.wine.clone(),
             wine_prefix: self.cli.wineprefix.clone(),
+            wine_prefs: self.prefs.wine.clone(),
+            runners_dir: Some(self.paths.runners_dir.clone()),
+            default_prefix_dir: Some(self.paths.wine_prefix_dir.clone()),
             steam: self.steam.trim().to_string(),
             steam_app_id: self.steam_app_id.trim().to_string(),
             steam_sdk_dir: self.ini.steam_sdk_dir().to_string(),
@@ -1062,6 +1174,9 @@ impl LauncherState {
             extra_args: Vec::new(),
             wine_bin: self.cli.wine.clone(),
             wine_prefix: self.cli.wineprefix.clone(),
+            wine_prefs: self.prefs.wine.clone(),
+            runners_dir: Some(self.paths.runners_dir.clone()),
+            default_prefix_dir: Some(self.paths.wine_prefix_dir.clone()),
             wait: false,
         };
         let proxy = self.proxy.clone();
@@ -1218,6 +1333,8 @@ impl LauncherState {
         StatePayload {
             version: env!("R1_VERSION"),
             channel: env!("R1_BUILD_CHANNEL"),
+            platform: runners::host_platform(),
+            runners_supported: runners::runners_supported(),
             busy: self.ops.is_busy(),
             checking_updates: self.checking_updates,
             status_line: self.status_line.clone(),
@@ -1288,6 +1405,7 @@ impl LauncherState {
                     listed_servers: m.listed_servers,
                 }),
             },
+            runners: runners::runners_supported().then(|| self.build_runners_payload()),
             themes,
             active_theme_css: self.theme.to_css_vars(),
             theme_dark: self.theme.dark,
@@ -1382,6 +1500,14 @@ impl LauncherState {
                     OpenDirTarget::Game => self.game_dir.clone(),
                     OpenDirTarget::Staging => self.paths.root.clone(),
                     OpenDirTarget::Logs => self.paths.logs_dir.clone(),
+                    OpenDirTarget::Prefix => {
+                        let p = runners::effective_prefix_dir(
+                            &self.prefs.wine,
+                            &self.paths.wine_prefix_dir,
+                        );
+                        let _ = std::fs::create_dir_all(&p);
+                        p
+                    }
                 };
                 if dir.is_dir() {
                     open_dir_in_os(&dir);
@@ -1614,6 +1740,140 @@ impl LauncherState {
                 }
                 self.emit_state(webview);
             }
+            InMsg::RefreshRunners => {
+                if !runners::runners_supported() || self.checking_runners {
+                    return;
+                }
+                self.checking_runners = true;
+                self.push_log(webview, "Refreshing Wine/Proton runner catalog...");
+                self.spawn_refresh_runners();
+                self.emit_state(webview);
+            }
+            InMsg::InstallRunner { kind } => {
+                if !runners::runners_supported() {
+                    return;
+                }
+                if self.ops.is_busy() {
+                    self.send_toast(webview, "Another task is already in progress.", "warn");
+                    return;
+                }
+                let Some(rk) = RunnerKind::from_id(&kind) else {
+                    self.send_toast(webview, format!("Unknown runner kind: {kind}"), "bad");
+                    return;
+                };
+                let Some(rel) = self.runner_catalog.get(rk).cloned() else {
+                    self.send_toast(webview, "Refresh catalog first to fetch release metadata.", "warn");
+                    return;
+                };
+                self.spawn_install_runner(webview, rel);
+                self.emit_state(webview);
+            }
+            InMsg::RemoveRunner { id, is_dxvk } => {
+                if !runners::runners_supported() {
+                    return;
+                }
+                if self.ops.is_busy() {
+                    self.send_toast(webview, "Another task is already in progress.", "warn");
+                    return;
+                }
+                self.spawn_remove_runner(webview, id, is_dxvk);
+                self.emit_state(webview);
+            }
+            InMsg::ApplyDxvk => {
+                if !runners::runners_supported() {
+                    return;
+                }
+                if self.ops.is_busy() {
+                    self.send_toast(webview, "Another task is already in progress.", "warn");
+                    return;
+                }
+                self.spawn_apply_dxvk(webview);
+                self.emit_state(webview);
+            }
+            InMsg::ResetPrefix => {
+                if !runners::runners_supported() {
+                    return;
+                }
+                if self.ops.is_busy() || self.running.client || self.running.server {
+                    self.send_toast(
+                        webview,
+                        "Stop running game/server and finish active tasks before resetting prefix.",
+                        "warn",
+                    );
+                    return;
+                }
+                self.spawn_reset_prefix(webview);
+                self.emit_state(webview);
+            }
+            InMsg::SaveWinePrefs { patch } => {
+                if let Some(v) = patch.runner_mode {
+                    self.prefs.wine.runner_mode = v.trim().to_string();
+                }
+                if let Some(v) = patch.prefer_system_wine {
+                    self.prefs.wine.prefer_system_wine = v;
+                }
+                if let Some(v) = patch.custom_wine_bin {
+                    let trimmed = v.trim().to_string();
+                    self.prefs.wine.custom_wine_bin = (!trimmed.is_empty()).then_some(trimmed);
+                }
+                if let Some(v) = patch.custom_prefix {
+                    let trimmed = v.trim().to_string();
+                    self.prefs.wine.custom_prefix = (!trimmed.is_empty()).then_some(trimmed);
+                }
+                if let Some(v) = patch.enable_dxvk {
+                    self.prefs.wine.enable_dxvk = v;
+                }
+                if let Some(v) = patch.esync {
+                    self.prefs.wine.esync = v;
+                }
+                if let Some(v) = patch.fsync {
+                    self.prefs.wine.fsync = v;
+                }
+                self.save_ini_and_prefs(webview);
+                if runners::runners_supported() {
+                    self.spawn_rescan_runner_inventory();
+                }
+                self.emit_state(webview);
+            }
+            InMsg::PickWineBin => {
+                if !runners::runners_supported() {
+                    return;
+                }
+                let proxy = self.proxy.clone();
+                thread::spawn(move || {
+                    if let Some(file) = rfd::FileDialog::new()
+                        .set_title("Select Wine or Proton Executable")
+                        .pick_file()
+                    {
+                        let _ = proxy.send_event(UserEvent::Bg(BgEvent::RunnerPathPicked {
+                            is_prefix: false,
+                            path: file,
+                        }));
+                    }
+                });
+            }
+            InMsg::PickWinePrefix => {
+                if !runners::runners_supported() {
+                    return;
+                }
+                let start = runners::effective_prefix_dir(
+                    &self.prefs.wine,
+                    &self.paths.wine_prefix_dir,
+                );
+                let proxy = self.proxy.clone();
+                thread::spawn(move || {
+                    let mut dlg = rfd::FileDialog::new().set_title("Select Wine Prefix Folder");
+                    if start.is_dir() {
+                        dlg = dlg.set_directory(&start);
+                    }
+                    if let Some(dir) = dlg.pick_folder() {
+                        let _ = proxy.send_event(UserEvent::Bg(BgEvent::RunnerPathPicked {
+                            is_prefix: true,
+                            path: dir,
+                        }));
+                    }
+                });
+            }
         }
     }
 
@@ -1838,7 +2098,385 @@ impl LauncherState {
                 self.emit_state(webview);
                 false
             }
+            BgEvent::RunnerCatalogDone { catalog, inventory } => {
+                self.checking_runners = false;
+                self.runner_catalog = *catalog;
+                self.runner_inventory = *inventory;
+                self.emit_state(webview);
+                false
+            }
+            BgEvent::RunnerInventoryDone(inv) => {
+                self.runner_inventory = *inv;
+                self.emit_state(webview);
+                false
+            }
+            BgEvent::RunnerProgress(prog) => {
+                send_to_js(
+                    webview,
+                    &OutMsg::RunnerProgress {
+                        kind: prog.kind.id(),
+                        stage: prog.stage.to_string(),
+                        filename: prog.filename,
+                        downloaded: prog.downloaded_bytes,
+                        total: prog.total_bytes,
+                    },
+                );
+                false
+            }
+            BgEvent::RunnerOpDone {
+                ok,
+                message,
+                inventory,
+                cleared_runner_id,
+            } => {
+                self.ops.clear(OpKind::Runner);
+                self.runner_inventory = *inventory;
+                if let Some(removed_id) = cleared_runner_id {
+                    if self.prefs.wine.runner_mode == format!("managed:{removed_id}") {
+                        self.prefs.wine.runner_mode = "auto".to_string();
+                        self.save_ini_and_prefs(webview);
+                    }
+                }
+                self.push_log(webview, message.clone());
+                self.send_toast(webview, message, if ok { "ok" } else { "bad" });
+                self.emit_state(webview);
+                false
+            }
+            BgEvent::RunnerPathPicked { is_prefix, path } => {
+                let text = path.to_string_lossy().into_owned();
+                if is_prefix {
+                    self.prefs.wine.custom_prefix = Some(text);
+                } else {
+                    self.prefs.wine.custom_wine_bin = Some(text);
+                    self.prefs.wine.runner_mode = "custom".to_string();
+                }
+                self.save_ini_and_prefs(webview);
+                self.spawn_rescan_runner_inventory();
+                self.emit_state(webview);
+                false
+            }
         }
+    }
+
+    fn build_runners_payload(&self) -> RunnersPayload {
+        let prefix = runners::effective_prefix_dir(&self.prefs.wine, &self.paths.wine_prefix_dir);
+        let active_summary = match runners::resolve_linux_runner(
+            self.cli.wine.as_deref(),
+            &self.prefs.wine,
+            &self.runner_inventory,
+        ) {
+            Ok(r) => format!("Active: {}", r.label()),
+            Err(_) => "Active: none installed — install Soda below or select System Wine"
+                .to_string(),
+        };
+
+        let mut env_parts = Vec::new();
+        if let Some(sys) = &self.runner_inventory.system_wine {
+            env_parts.push(format!(
+                "System Wine: {}",
+                sys.version.as_deref().unwrap_or("found")
+            ));
+        } else {
+            env_parts.push("System Wine: not installed".to_string());
+        }
+        if let Some(ver) = &self.runner_inventory.prefix_dxvk_version {
+            env_parts.push(format!("Prefix DXVK: {ver}"));
+        } else if !self.runner_inventory.dxvk.is_empty() {
+            env_parts.push("Prefix DXVK: ready (applies on launch)".to_string());
+        } else {
+            env_parts.push("Prefix DXVK: not installed".to_string());
+        }
+        if self.runner_inventory.umu_run.is_some() {
+            env_parts.push("umu-run: available".to_string());
+        } else if self.runner_inventory.steam_sniper_run.is_some() {
+            env_parts.push("Steam Runtime sniper: available".to_string());
+        }
+
+        let mut options = vec![
+            RunnerOptionPayload {
+                value: "auto".to_string(),
+                label: if self.prefs.wine.prefer_system_wine {
+                    "Auto (Prefer System Wine)".to_string()
+                } else {
+                    "Auto (Prefer Managed / Proton)".to_string()
+                },
+            },
+            RunnerOptionPayload {
+                value: "system".to_string(),
+                label: match &self.runner_inventory.system_wine {
+                    Some(sys) => format!(
+                        "System Wine ({})",
+                        sys.version.as_deref().unwrap_or("PATH")
+                    ),
+                    None => "System Wine (not found)".to_string(),
+                },
+            },
+        ];
+        for m in &self.runner_inventory.managed {
+            options.push(RunnerOptionPayload {
+                value: format!("managed:{}", m.id),
+                label: format!("{} — {}", m.kind.display_name(), m.version),
+            });
+        }
+        for ep in &self.runner_inventory.external_protons {
+            options.push(RunnerOptionPayload {
+                value: format!("proton:{}", ep.script.to_string_lossy()),
+                label: format!("{} ({})", ep.name, ep.source),
+            });
+        }
+        options.push(RunnerOptionPayload {
+            value: "custom".to_string(),
+            label: "Custom binary path…".to_string(),
+        });
+
+        let row_for = |kind: RunnerKind| -> RunnerRowPayload {
+            let latest = self.runner_catalog.get(kind);
+            let error = self.runner_catalog.error(kind).map(str::to_owned);
+            let (installed_id, installed_version) = if kind.is_dxvk() {
+                match self.runner_inventory.dxvk.first() {
+                    Some(d) => (Some(d.id.clone()), Some(d.version.clone())),
+                    None => (None, None),
+                }
+            } else {
+                match self
+                    .runner_inventory
+                    .managed
+                    .iter()
+                    .find(|m| m.kind == kind)
+                {
+                    Some(m) => (Some(m.id.clone()), Some(m.version.clone())),
+                    None => (None, None),
+                }
+            };
+            let update_available = match (&installed_id, latest) {
+                (Some(cur), Some(lat)) => cur != &lat.id,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            RunnerRowPayload {
+                kind: kind.id(),
+                installed_id,
+                installed_version,
+                latest_id: latest.map(|l| l.id.clone()),
+                latest_version: latest.map(|l| l.version.clone()),
+                latest_size_bytes: latest.map(|l| l.size_bytes).unwrap_or(0),
+                update_available,
+                error,
+            }
+        };
+
+        RunnersPayload {
+            checking: self.checking_runners,
+            runner_mode: self.prefs.wine.runner_mode.clone(),
+            prefer_system_wine: self.prefs.wine.prefer_system_wine,
+            custom_wine_bin: self.prefs.wine.custom_wine_bin.clone().unwrap_or_default(),
+            custom_prefix: self.prefs.wine.custom_prefix.clone().unwrap_or_default(),
+            default_prefix: prefix.to_string_lossy().into_owned(),
+            enable_dxvk: self.prefs.wine.enable_dxvk,
+            esync: self.prefs.wine.esync,
+            fsync: self.prefs.wine.fsync,
+            active_summary,
+            env_summary: env_parts.join(" | "),
+            prefix_initialized: self.runner_inventory.prefix_initialized,
+            prefix_dxvk_version: self.runner_inventory.prefix_dxvk_version.clone(),
+            dxvk_installed: !self.runner_inventory.dxvk.is_empty(),
+            options,
+            catalog: RunnerCatalogPayload {
+                soda: row_for(RunnerKind::Soda),
+                wine_proton: row_for(RunnerKind::WineProton),
+                ge_proton: row_for(RunnerKind::GeProton),
+                dxvk: row_for(RunnerKind::Dxvk),
+            },
+        }
+    }
+
+    fn spawn_refresh_runners(&self) {
+        let proxy = self.proxy.clone();
+        let runners_dir = self.paths.runners_dir.clone();
+        let prefix = runners::effective_prefix_dir(&self.prefs.wine, &self.paths.wine_prefix_dir);
+        thread::spawn(move || {
+            let inv = runners::scan_local_runners(&runners_dir, &prefix);
+            let _ = proxy.send_event(UserEvent::Bg(BgEvent::RunnerInventoryDone(Box::new(
+                inv.clone(),
+            ))));
+            let cat = runners::fetch_runner_catalog();
+            let inv2 = runners::scan_local_runners(&runners_dir, &prefix);
+            let _ = proxy.send_event(UserEvent::Bg(BgEvent::RunnerCatalogDone {
+                catalog: Box::new(cat),
+                inventory: Box::new(inv2),
+            }));
+        });
+    }
+
+    fn spawn_rescan_runner_inventory(&self) {
+        let proxy = self.proxy.clone();
+        let runners_dir = self.paths.runners_dir.clone();
+        let prefix = runners::effective_prefix_dir(&self.prefs.wine, &self.paths.wine_prefix_dir);
+        thread::spawn(move || {
+            let inv = runners::scan_local_runners(&runners_dir, &prefix);
+            let _ = proxy.send_event(UserEvent::Bg(BgEvent::RunnerInventoryDone(Box::new(inv))));
+        });
+    }
+
+    fn spawn_install_runner(&mut self, webview: &wry::WebView, rel: RunnerRelease) {
+        self.ops.runner = true;
+        self.push_log(
+            webview,
+            format!("Installing {} ({})...", rel.kind.display_name(), rel.version),
+        );
+        let proxy = self.proxy.clone();
+        let runners_dir = self.paths.runners_dir.clone();
+        let downloads_dir = self.paths.downloads_dir.clone();
+        let prefix = runners::effective_prefix_dir(&self.prefs.wine, &self.paths.wine_prefix_dir);
+        let enable_dxvk = self.prefs.wine.enable_dxvk;
+        let prefs = self.prefs.wine.clone();
+        let cli_wine = self.cli.wine.clone();
+        thread::spawn(move || {
+            let mut guard = OpGuard::new(OpKind::Runner, proxy.clone());
+            let p_clone = proxy.clone();
+            let res = runners::install_runner_release(&rel, &runners_dir, &downloads_dir, move |p| {
+                let _ = p_clone.send_event(UserEvent::Bg(BgEvent::RunnerProgress(p)));
+            });
+            let inv = runners::scan_local_runners(&runners_dir, &prefix);
+            let (ok, message) = match res {
+                Ok(dest) => {
+                    let mut msg = format!(
+                        "Installed {} ({}) to {}",
+                        rel.kind.display_name(),
+                        rel.version,
+                        dest.display()
+                    );
+                    if rel.kind.is_dxvk() && enable_dxvk {
+                        if let Some(dxvk) = inv.dxvk.first() {
+                            let wine_bin = runners::resolve_linux_runner(
+                                cli_wine.as_deref(),
+                                &prefs,
+                                &inv,
+                            )
+                            .ok()
+                            .and_then(|r| match r {
+                                runners::ResolvedRunner::Wine { bin, .. } => Some(bin),
+                                runners::ResolvedRunner::Proton { .. } => None,
+                            });
+                            if let Ok(n) =
+                                runners::apply_dxvk_to_prefix(dxvk, &prefix, wine_bin.as_deref())
+                            {
+                                msg = format!(
+                                    "Installed DXVK {} and applied {n} DLLs to prefix.",
+                                    dxvk.version
+                                );
+                            }
+                        }
+                    }
+                    (true, msg)
+                }
+                Err(err) => (false, format!("{} install failed: {err}", rel.kind.display_name())),
+            };
+            let inv_final = runners::scan_local_runners(&runners_dir, &prefix);
+            guard.disarm();
+            let _ = proxy.send_event(UserEvent::Bg(BgEvent::RunnerOpDone {
+                ok,
+                message,
+                inventory: Box::new(inv_final),
+                cleared_runner_id: None,
+            }));
+        });
+    }
+
+    fn spawn_remove_runner(&mut self, webview: &wry::WebView, id: String, is_dxvk: bool) {
+        self.ops.runner = true;
+        self.push_log(webview, format!("Removing runner '{id}'..."));
+        let proxy = self.proxy.clone();
+        let runners_dir = self.paths.runners_dir.clone();
+        let prefix = runners::effective_prefix_dir(&self.prefs.wine, &self.paths.wine_prefix_dir);
+        thread::spawn(move || {
+            let mut guard = OpGuard::new(OpKind::Runner, proxy.clone());
+            let (ok, message, cleared) = match runners::remove_installed_runner(&runners_dir, &id, is_dxvk) {
+                Ok(()) => (true, format!("Removed '{id}'."), (!is_dxvk).then_some(id)),
+                Err(err) => (false, format!("Failed to remove '{id}': {err}"), None),
+            };
+            let inv = runners::scan_local_runners(&runners_dir, &prefix);
+            guard.disarm();
+            let _ = proxy.send_event(UserEvent::Bg(BgEvent::RunnerOpDone {
+                ok,
+                message,
+                inventory: Box::new(inv),
+                cleared_runner_id: cleared,
+            }));
+        });
+    }
+
+    fn spawn_apply_dxvk(&mut self, webview: &wry::WebView) {
+        self.ops.runner = true;
+        self.push_log(webview, "Applying DXVK DLLs to Wine prefix...");
+        let proxy = self.proxy.clone();
+        let runners_dir = self.paths.runners_dir.clone();
+        let prefix = runners::effective_prefix_dir(&self.prefs.wine, &self.paths.wine_prefix_dir);
+        let prefs = self.prefs.wine.clone();
+        let cli_wine = self.cli.wine.clone();
+        thread::spawn(move || {
+            let mut guard = OpGuard::new(OpKind::Runner, proxy.clone());
+            let inv = runners::scan_local_runners(&runners_dir, &prefix);
+            let (ok, message) = match inv.dxvk.first() {
+                Some(dxvk) => {
+                    let wine_bin = runners::resolve_linux_runner(cli_wine.as_deref(), &prefs, &inv)
+                        .ok()
+                        .and_then(|r| match r {
+                            runners::ResolvedRunner::Wine { bin, .. } => Some(bin),
+                            runners::ResolvedRunner::Proton { .. } => None,
+                        });
+                    match runners::apply_dxvk_to_prefix(dxvk, &prefix, wine_bin.as_deref()) {
+                        Ok(n) => (
+                            true,
+                            format!(
+                                "Applied DXVK {} ({n} DLLs) to {}",
+                                dxvk.version,
+                                prefix.display()
+                            ),
+                        ),
+                        Err(err) => (false, format!("DXVK apply failed: {err}")),
+                    }
+                }
+                None => (false, "No DXVK package installed yet.".to_string()),
+            };
+            let inv_after = runners::scan_local_runners(&runners_dir, &prefix);
+            guard.disarm();
+            let _ = proxy.send_event(UserEvent::Bg(BgEvent::RunnerOpDone {
+                ok,
+                message,
+                inventory: Box::new(inv_after),
+                cleared_runner_id: None,
+            }));
+        });
+    }
+
+    fn spawn_reset_prefix(&mut self, webview: &wry::WebView) {
+        self.ops.runner = true;
+        let prefix = runners::effective_prefix_dir(&self.prefs.wine, &self.paths.wine_prefix_dir);
+        self.push_log(webview, format!("Resetting Wine prefix {}...", prefix.display()));
+        let proxy = self.proxy.clone();
+        let runners_dir = self.paths.runners_dir.clone();
+        thread::spawn(move || {
+            let mut guard = OpGuard::new(OpKind::Runner, proxy.clone());
+            let (ok, message) = match runners::reset_prefix(&prefix) {
+                Ok(()) => (
+                    true,
+                    format!(
+                        "Reset Wine prefix {}. It will re-initialize on next launch.",
+                        prefix.display()
+                    ),
+                ),
+                Err(err) => (false, format!("Prefix reset failed: {err}")),
+            };
+            let inv = runners::scan_local_runners(&runners_dir, &prefix);
+            guard.disarm();
+            let _ = proxy.send_event(UserEvent::Bg(BgEvent::RunnerOpDone {
+                ok,
+                message,
+                inventory: Box::new(inv),
+                cleared_runner_id: None,
+            }));
+        });
     }
 }
 

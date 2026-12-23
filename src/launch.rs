@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
+use crate::config::WinePrefs;
 use crate::detect::constant_time_eq;
 use crate::process::{
     self, backend_health, clear_tracked_backend, configure_backend_process_group,
@@ -25,6 +26,7 @@ use crate::process::{
     stop_local_backend_in, tcp_port_open, udp_port_available, wine_version, BACKEND_AUTH_PORT,
     BACKEND_CONTROL_PORT, BACKEND_DISCOVERY_PORT, BACKEND_LOBBY_PORT, BACKEND_STUN_PORT,
 };
+use crate::runners::{self, ResolvedRunner};
 
 /// Video launch dvars translated to `+set r_mode` / `r_displayMode` / `r_displayRefresh`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -51,6 +53,9 @@ pub struct ClientLaunchOptions {
     pub extra_args: Vec<String>,
     pub wine_bin: Option<PathBuf>,
     pub wine_prefix: Option<PathBuf>,
+    pub wine_prefs: WinePrefs,
+    pub runners_dir: Option<PathBuf>,
+    pub default_prefix_dir: Option<PathBuf>,
     pub wait: bool,
     pub steam: String,
     pub steam_app_id: String,
@@ -68,6 +73,9 @@ pub struct ServerLaunchOptions {
     pub extra_args: Vec<String>,
     pub wine_bin: Option<PathBuf>,
     pub wine_prefix: Option<PathBuf>,
+    pub wine_prefs: WinePrefs,
+    pub runners_dir: Option<PathBuf>,
+    pub default_prefix_dir: Option<PathBuf>,
     pub wait: bool,
 }
 
@@ -464,6 +472,15 @@ pub fn resolve_steam_env(
 }
 
 fn apply_steam_and_cef_env(cmd: &mut Command, steam: Option<&SteamEnv>, disable_cef: Option<bool>) {
+    apply_steam_and_cef_env_ext(cmd, steam, disable_cef, false);
+}
+
+fn apply_steam_and_cef_env_ext(
+    cmd: &mut Command,
+    steam: Option<&SteamEnv>,
+    disable_cef: Option<bool>,
+    map_paths_for_wine: bool,
+) {
     if let Some(st) = steam {
         cmd.env("R1MOD_STEAM", if st.enabled { "1" } else { "0" });
         if let Some(app_id) = &st.app_id {
@@ -472,7 +489,12 @@ fn apply_steam_and_cef_env(cmd: &mut Command, steam: Option<&SteamEnv>, disable_
             cmd.env_remove("R1MOD_STEAM_APPID");
         }
         if let Some(sdk_dir) = &st.sdk_dir {
-            cmd.env("R1MOD_STEAM_SDK_DIR", sdk_dir);
+            let val = if map_paths_for_wine && !cfg!(target_os = "windows") {
+                posix_to_wine_path(Path::new(sdk_dir))
+            } else {
+                sdk_dir.clone()
+            };
+            cmd.env("R1MOD_STEAM_SDK_DIR", val);
         } else {
             cmd.env_remove("R1MOD_STEAM_SDK_DIR");
         }
@@ -1106,12 +1128,26 @@ pub fn launch_client_with_log(
     game_args.extend(build_video_args(&opts.video));
     game_args.extend(opts.extra_args.iter().cloned());
 
+    let default_runners_dir = opts
+        .runners_dir
+        .clone()
+        .or_else(|| opts.client_dir.parent().map(|p| p.join("runners")))
+        .unwrap_or_else(|| opts.client_dir.join("runners"));
+    let default_prefix_dir = opts
+        .default_prefix_dir
+        .clone()
+        .or_else(|| opts.client_dir.parent().map(|p| p.join("prefix")))
+        .unwrap_or_else(|| opts.client_dir.join("prefix"));
+
     let mut cmd = build_windows_or_wine_command(
         &opts.exe_path,
         &opts.game_dir,
         &game_args,
         opts.wine_bin.as_deref(),
         opts.wine_prefix.as_deref(),
+        &opts.wine_prefs,
+        &default_runners_dir,
+        &default_prefix_dir,
         true,
         &mut logs,
     )?;
@@ -1162,7 +1198,7 @@ pub fn launch_client_with_log(
             cmd.env("R1MOD_MASTER", master.trim());
         }
     }
-    apply_steam_and_cef_env(&mut cmd, Some(&steam_env), Some(opts.disable_cef));
+    apply_steam_and_cef_env_ext(&mut cmd, Some(&steam_env), Some(opts.disable_cef), true);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -1358,6 +1394,17 @@ pub fn launch_server(opts: &ServerLaunchOptions) -> Result<LaunchOutcome, String
         ));
     };
 
+    let default_runners_dir = opts
+        .runners_dir
+        .clone()
+        .or_else(|| opts.server_dir.parent().map(|p| p.join("runners")))
+        .unwrap_or_else(|| opts.server_dir.join("runners"));
+    let default_prefix_dir = opts
+        .default_prefix_dir
+        .clone()
+        .or_else(|| opts.server_dir.parent().map(|p| p.join("prefix")))
+        .unwrap_or_else(|| opts.server_dir.join("prefix"));
+
     let mut logs = Vec::new();
     let mut cmd = build_windows_or_wine_command(
         &exe_path,
@@ -1365,6 +1412,9 @@ pub fn launch_server(opts: &ServerLaunchOptions) -> Result<LaunchOutcome, String
         &opts.extra_args,
         opts.wine_bin.as_deref(),
         opts.wine_prefix.as_deref(),
+        &opts.wine_prefs,
+        &default_runners_dir,
+        &default_prefix_dir,
         false,
         &mut logs,
     )?;
@@ -1401,54 +1451,20 @@ pub fn launch_server(opts: &ServerLaunchOptions) -> Result<LaunchOutcome, String
 }
 
 fn merge_wine_dll_overrides(existing: Option<&str>) -> String {
-    match existing.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(cur) if cur.to_ascii_lowercase().contains("version=") => cur.to_string(),
-        Some(cur) => format!("{cur};version=n,b"),
-        None => "version=n,b".to_string(),
-    }
+    runners::merge_dll_overrides(existing, &[("version", "n,b")])
 }
 
-fn is_proton_script(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("proton"))
-}
-
-fn find_steam_root_for_proton(proton_path: &Path) -> Option<PathBuf> {
-    if let Ok(explicit) = env::var("STEAM_COMPAT_CLIENT_INSTALL_PATH") {
-        let p = PathBuf::from(explicit.trim());
-        if p.is_dir() {
-            return Some(p);
-        }
-    }
-    // Typical layout: <steam_root>/steamapps/common/Proton .../proton
-    for ancestor in proton_path.ancestors() {
-        if ancestor.file_name().and_then(|n| n.to_str()) == Some("steamapps") {
-            if let Some(root) = ancestor.parent() {
-                return Some(root.to_path_buf());
-            }
-        }
-    }
-    if let Ok(home) = env::var("HOME") {
-        for cand in [
-            PathBuf::from(&home).join(".local/share/Steam"),
-            PathBuf::from(&home).join(".steam/steam"),
-        ] {
-            if cand.is_dir() {
-                return Some(cand);
-            }
-        }
-    }
-    None
-}
-
-/// Constructs a native Windows `Command` or a Unix Wine/Proton/Whisky/CrossOver `Command`.
+/// Constructs a native Windows `Command` or a Unix Wine/Soda/Proton/Whisky/CrossOver `Command`.
+#[allow(clippy::too_many_arguments)]
 fn build_windows_or_wine_command(
     exe_path: &Path,
     working_dir: &Path,
     args: &[String],
     wine_bin: Option<&Path>,
     wine_prefix: Option<&Path>,
+    wine_prefs: &WinePrefs,
+    runners_dir: &Path,
+    default_prefix_dir: &Path,
     inject_version_override: bool,
     logs: &mut Vec<String>,
 ) -> Result<Command, String> {
@@ -1468,45 +1484,130 @@ fn build_windows_or_wine_command(
         return Ok(cmd);
     }
 
+    if cfg!(target_os = "linux") {
+        let prefix = wine_prefix
+            .map(PathBuf::from)
+            .unwrap_or_else(|| runners::effective_prefix_dir(wine_prefs, default_prefix_dir));
+        let _ = fs::create_dir_all(&prefix);
+        let inv = runners::scan_local_runners(runners_dir, &prefix);
+        let resolved = runners::resolve_linux_runner(wine_bin, wine_prefs, &inv)?;
+        let existing_overrides = env::var("WINEDLLOVERRIDES").ok();
+
+        match resolved {
+            ResolvedRunner::Proton { script, label, .. } => {
+                let mut cmd = if let Some(umu) = &inv.umu_run {
+                    let mut c = Command::new(umu);
+                    if let Some(proton_dir) = script.parent() {
+                        c.env("PROTONPATH", proton_dir);
+                    }
+                    c.env("WINEPREFIX", &prefix)
+                        .env("GAMEID", "umu-0")
+                        .arg(exe_path)
+                        .args(args);
+                    logs.push(format!(
+                        "launching via umu-run + {label} (prefix {})",
+                        prefix.display()
+                    ));
+                    c
+                } else if let Some(sniper) = &inv.steam_sniper_run {
+                    let mut c = Command::new(sniper);
+                    c.arg("--")
+                        .arg(&script)
+                        .arg("run")
+                        .arg(exe_path)
+                        .args(args);
+                    logs.push(format!(
+                        "launching via SteamLinuxRuntime_sniper + {label} (compatdata {})",
+                        prefix.display()
+                    ));
+                    c
+                } else {
+                    let mut c = Command::new(&script);
+                    c.arg("run").arg(exe_path).args(args);
+                    logs.push(format!(
+                        "launching via {label} (compatdata {})",
+                        prefix.display()
+                    ));
+                    c
+                };
+                cmd.current_dir(working_dir);
+                cmd.env("STEAM_COMPAT_DATA_PATH", &prefix);
+                cmd.env("STEAM_COMPAT_APP_ID", "0");
+                if let Some(steam_root) = runners::find_steam_root_for_proton(&script) {
+                    cmd.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", steam_root);
+                }
+                if inject_version_override {
+                    let overrides = merge_wine_dll_overrides(existing_overrides.as_deref());
+                    cmd.env("WINEDLLOVERRIDES", overrides);
+                }
+                return Ok(cmd);
+            }
+            ResolvedRunner::Wine { bin, label, .. } => {
+                let mut required_overrides: Vec<(&str, &str)> = Vec::new();
+                if inject_version_override {
+                    required_overrides.push(("version", "n,b"));
+                    if wine_prefs.enable_dxvk {
+                        match runners::ensure_dxvk_in_prefix(&inv, &prefix, &bin, logs) {
+                            Ok(true) => {
+                                for dll in ["d3d8", "d3d9", "d3d10core", "d3d11", "dxgi"] {
+                                    required_overrides.push((dll, "n,b"));
+                                }
+                            }
+                            Ok(false) => {
+                                logs.push(
+                                    "DXVK enabled in preferences, but no DXVK package is installed yet (install in Runners tab); continuing with WineD3D."
+                                        .to_string(),
+                                );
+                            }
+                            Err(err) => {
+                                logs.push(format!(
+                                    "warning: failed to prepare DXVK in prefix ({err}); continuing with WineD3D"
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                let mut cmd = Command::new(&bin);
+                cmd.current_dir(working_dir).arg(exe_path).args(args);
+                cmd.env("WINEPREFIX", &prefix);
+                cmd.env("WINEARCH", "win64");
+                cmd.env("WINEESYNC", if wine_prefs.esync { "1" } else { "0" });
+                cmd.env("WINEFSYNC", if wine_prefs.fsync { "1" } else { "0" });
+                if !required_overrides.is_empty() {
+                    let overrides = runners::merge_dll_overrides(
+                        existing_overrides.as_deref(),
+                        &required_overrides,
+                    );
+                    cmd.env("WINEDLLOVERRIDES", overrides);
+                }
+                logs.push(format!(
+                    "launching via {label} (prefix {})",
+                    prefix.display()
+                ));
+                return Ok(cmd);
+            }
+        }
+    }
+
+    // macOS / other Unix fallback (Wine, Whisky, CrossOver).
     let wine = match wine_bin {
         Some(p) => p.to_path_buf(),
         None => detect_wine_binary().ok_or_else(|| {
-            "Wine/Proton/Whisky/CrossOver not found; pass --wine or set R1XO_WINE".to_string()
+            "Wine/Whisky/CrossOver not found; pass --wine or set R1XO_WINE".to_string()
         })?,
     };
-
     let mut cmd = Command::new(&wine);
-    cmd.current_dir(working_dir);
-    if is_proton_script(&wine) {
-        cmd.arg("run").arg(exe_path).args(args);
-        let compat_data = wine_prefix
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("STEAM_COMPAT_DATA_PATH").map(PathBuf::from))
-            .unwrap_or_else(|| working_dir.join(".r1xo-proton-compatdata"));
-        let _ = fs::create_dir_all(&compat_data);
-        cmd.env("STEAM_COMPAT_DATA_PATH", &compat_data);
-        if let Some(steam_root) = find_steam_root_for_proton(&wine) {
-            cmd.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", steam_root);
-        }
-        logs.push(format!(
-            "launching via Proton ({}, compatdata {})",
-            wine.display(),
-            compat_data.display()
-        ));
-    } else {
-        cmd.arg(exe_path).args(args);
-        if let Some(prefix) = wine_prefix {
-            cmd.env("WINEPREFIX", prefix);
-        }
-        logs.push(format!("launching via Wine ({})", wine.display()));
+    cmd.current_dir(working_dir).arg(exe_path).args(args);
+    if let Some(prefix) = wine_prefix {
+        cmd.env("WINEPREFIX", prefix);
     }
-
     if inject_version_override {
         let existing = env::var("WINEDLLOVERRIDES").ok();
         let overrides = merge_wine_dll_overrides(existing.as_deref());
         cmd.env("WINEDLLOVERRIDES", overrides);
     }
-
+    logs.push(format!("launching via Wine ({})", wine.display()));
     Ok(cmd)
 }
 

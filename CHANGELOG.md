@@ -4,6 +4,15 @@ Versions follow SemVer 2.0.0 (`MAJOR.MINOR.PATCH`), tagged `vX.Y.Z`.
 
 ## Unreleased
 
+- Added (Linux Runners): Added a Linux-only **Runners** tab (hidden on Windows/macOS) to download, checksum-verify,
+  and manage Soda (`bottlesdevs/wine`), Kron4ek Wine-Proton WoW64 (`Kron4ek/Wine-Builds`), GE-Proton
+  (`GloriousEggroll/proton-ge-custom`), and DXVK (`doitsujin/dxvk`) into `<staging>/runners` with an isolated POSIX
+  Wine prefix (`<staging>/prefix`), optional `Prefer system Wine` toggle, automatic DXVK DLL deployment, `umu-run` /
+  `SteamLinuxRuntime_sniper` / `compatibilitytools.d` / Flatpak Steam detection, and `Z:\` translation of
+  `R1MOD_STEAM_SDK_DIR`. Built and unit-tested on Windows and Linux (Arch WSL2, including live catalog fetch and
+  tarball extraction); not yet exercised in a live desktop Linux game launch.
+  (`src/runners.rs`, `src/launch.rs`, `src/paths.rs`, `src/config.rs`, `src/ui/mod.rs`, `assets/ui/index.html`,
+  `assets/ui/app.js`)
 - Fixed (Backend & Proton): Replaced `tasklist`/`netstat`/`taskkill`/`lsof` subprocess polling with native OS process
   enumeration and TCP listener lookups (`CreateToolhelp32Snapshot`/`GetExtendedTcpTable` on Windows, `/proc` on Linux),
   added graceful backend shutdown and readiness checks via `local_auth.control`, extended backend startup headroom under

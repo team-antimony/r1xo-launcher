@@ -318,6 +318,7 @@ fn run_cli_client(cli: &CliArgs, paths: &StagingPaths) -> ExitCode {
         }
     };
 
+    let prefs = LauncherPrefs::load_or_default(&paths.launcher_json);
     let opts = ClientLaunchOptions {
         game_dir,
         client_dir: paths.client_dir.clone(),
@@ -347,6 +348,9 @@ fn run_cli_client(cli: &CliArgs, paths: &StagingPaths) -> ExitCode {
             .collect(),
         wine_bin: cli.wine.clone(),
         wine_prefix: cli.wineprefix.clone(),
+        wine_prefs: prefs.wine,
+        runners_dir: Some(paths.runners_dir.clone()),
+        default_prefix_dir: Some(paths.wine_prefix_dir.clone()),
         steam: ini.steam().to_string(),
         steam_app_id: ini.steam_app_id().to_string(),
         steam_sdk_dir: ini.steam_sdk_dir().to_string(),
@@ -392,6 +396,7 @@ fn run_cli_server(cli: &CliArgs, paths: &StagingPaths) -> ExitCode {
     let master = cli
         .effective_master()
         .or_else(|| non_empty(ini.master()));
+    let prefs = LauncherPrefs::load_or_default(&paths.launcher_json);
     let opts = ServerLaunchOptions {
         server_dir: paths.server_dir.clone(),
         game_dir,
@@ -400,6 +405,9 @@ fn run_cli_server(cli: &CliArgs, paths: &StagingPaths) -> ExitCode {
         extra_args: Vec::new(),
         wine_bin: cli.wine.clone(),
         wine_prefix: cli.wineprefix.clone(),
+        wine_prefs: prefs.wine,
+        runners_dir: Some(paths.runners_dir.clone()),
+        default_prefix_dir: Some(paths.wine_prefix_dir.clone()),
         wait: !cli.no_wait,
     };
     match launch_server(&opts) {
