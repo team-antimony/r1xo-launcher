@@ -2,29 +2,27 @@
 
 Versions follow SemVer 2.0.0 (`MAJOR.MINOR.PATCH`), tagged `vX.Y.Z`.
 
-## Unreleased
+## 0.9.0 - 2026-12-23
 
 - Added (Linux Runners): Added a Linux-only **Runners** tab (hidden on Windows/macOS) to download, checksum-verify,
-  and manage Soda (`bottlesdevs/wine`), Kron4ek Wine-Proton WoW64 (`Kron4ek/Wine-Builds`), GE-Proton
-  (`GloriousEggroll/proton-ge-custom`), and DXVK (`doitsujin/dxvk`) into `<staging>/runners` with an isolated POSIX
-  Wine prefix (`<staging>/prefix`), optional `Prefer system Wine` toggle, automatic DXVK DLL deployment, `umu-run` /
-  `SteamLinuxRuntime_sniper` / `compatibilitytools.d` / Flatpak Steam detection, and `Z:\` translation of
-  `R1MOD_STEAM_SDK_DIR`. Built and unit-tested on Windows and Linux (Arch WSL2, including live catalog fetch and
-  tarball extraction); not yet exercised in a live desktop Linux game launch.
-  (`src/runners.rs`, `src/launch.rs`, `src/paths.rs`, `src/config.rs`, `src/ui/mod.rs`, `assets/ui/index.html`,
-  `assets/ui/app.js`)
+  and manage Kron4ek Wine-Proton WoW64 (`Kron4ek/Wine-Builds`, recommended pure-WoW64 default), Soda
+  (`bottlesdevs/wine`, multilib-checked), GE-Proton (`GloriousEggroll/proton-ge-custom`), and DXVK (`doitsujin/dxvk`)
+  into `<staging>/runners` with an isolated POSIX Wine prefix (`<staging>/prefix`), optional `Prefer system Wine`
+  toggle, automatic DXVK DLL deployment (and explicit builtin override when unchecked), `CUPS_SERVER` workaround for
+  Wine's `WINSPOOL.DRV` `libcups` hang, `ace-drv32=d;vsddrvdll=d` override preventing `TP (13, 131079, 63)` under
+  Wine/Proton, `umu-run` / `SteamLinuxRuntime_sniper` / `compatibilitytools.d` / Flatpak Steam detection, and `Z:\`
+  translation of `R1MOD_STEAM_SDK_DIR`. Verified end-to-end in Arch WSL2/WSLg with Kron4ek `wine-proton-11.0-3` +
+  DXVK `v3.2.1` + retail 3.19.26.22. (`src/runners.rs`, `src/launch.rs`, `src/paths.rs`, `src/config.rs`,
+  `src/ui/mod.rs`, `assets/ui/index.html`, `assets/ui/app.js`)
 - Fixed (Backend & Proton): Replaced `tasklist`/`netstat`/`taskkill`/`lsof` subprocess polling with native OS process
   enumeration and TCP listener lookups (`CreateToolhelp32Snapshot`/`GetExtendedTcpTable` on Windows, `/proc` on Linux),
   added graceful backend shutdown and readiness checks via `local_auth.control`, extended backend startup headroom under
   Wine/Proton, failed fast with `backend.log` diagnostics instead of launching into Error 100, fixed backend log-tailer
-  thread leaks, auto-injected `WINEDLLOVERRIDES=version=n,b` when running Windows `r1xo.exe` under Wine/Proton, and
-  fixed Linux Proton (`proton run`) invocation, `Z:\` env-path translation, and wrapper-exit backend lifetime tracking.
-  Built and unit-tested on Windows and Linux (WSL2); not yet verified in a live Steam Proton session.
-  (`src/process.rs`, `src/launch.rs`, `src/lib.rs`)
+  thread leaks, auto-injected `WINEDLLOVERRIDES=version=n,b;ace-drv32=d;vsddrvdll=d` when running under Wine/Proton,
+  and fixed wrapper-exit backend lifetime tracking. (`src/process.rs`, `src/launch.rs`, `src/lib.rs`)
 - Fixed (UI): Moved game-folder detection/hashing, folder picker, support-log export, process checks, and window-close
   backend shutdown off the `tao`/`wry` event loop, and replaced the single `busy` flag with panic-safe in-flight
-  operation tracking to prevent UI lockups. Built and unit-tested on Windows; not yet exercised in a live GUI session.
-  (`src/ui/mod.rs`)
+  operation tracking to prevent UI lockups. (`src/ui/mod.rs`)
 
 ## 0.8.1 - 2026-12-18
 
