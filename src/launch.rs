@@ -1451,7 +1451,13 @@ pub fn launch_server(opts: &ServerLaunchOptions) -> Result<LaunchOutcome, String
 }
 
 fn merge_wine_dll_overrides(existing: Option<&str>) -> String {
-    runners::merge_dll_overrides(existing, &[("version", "n,b")])
+    // Load our <game>\version.dll proxy first (`version=n,b`) and disable Tencent's
+    // kernel-driver loaders (`ace-drv32`, `vsddrvdll`) under Wine/Proton so `ace-base.sys`
+    // does not crash winedevice.exe and trigger TP (13, 131079, 63).
+    runners::merge_dll_overrides(
+        existing,
+        &[("version", "n,b"), ("ace-drv32", "d"), ("vsddrvdll", "d")],
+    )
 }
 
 /// Constructs a native Windows `Command` or a Unix Wine/Soda/Proton/Whisky/CrossOver `Command`.
@@ -1550,6 +1556,8 @@ fn build_windows_or_wine_command(
                 let mut required_overrides: Vec<(&str, &str)> = Vec::new();
                 if inject_version_override {
                     required_overrides.push(("version", "n,b"));
+                    required_overrides.push(("ace-drv32", "d"));
+                    required_overrides.push(("vsddrvdll", "d"));
                     if wine_prefs.enable_dxvk {
                         match runners::ensure_dxvk_in_prefix(&inv, &prefix, &bin, logs) {
                             Ok(true) => {
@@ -2196,16 +2204,22 @@ mod tests {
     }
 
     #[test]
-    fn merge_wine_dll_overrides_adds_version_native_builtin() {
-        assert_eq!(merge_wine_dll_overrides(None), "version=n,b");
-        assert_eq!(merge_wine_dll_overrides(Some("")), "version=n,b");
+    fn merge_wine_dll_overrides_adds_version_and_disables_ace_driver_loaders() {
+        assert_eq!(
+            merge_wine_dll_overrides(None),
+            "version=n,b;ace-drv32=d;vsddrvdll=d"
+        );
+        assert_eq!(
+            merge_wine_dll_overrides(Some("")),
+            "version=n,b;ace-drv32=d;vsddrvdll=d"
+        );
         assert_eq!(
             merge_wine_dll_overrides(Some("d3d9=n,b")),
-            "d3d9=n,b;version=n,b"
+            "d3d9=n,b;version=n,b;ace-drv32=d;vsddrvdll=d"
         );
         assert_eq!(
             merge_wine_dll_overrides(Some("d3d9=n,b;version=n")),
-            "d3d9=n,b;version=n"
+            "d3d9=n,b;version=n;ace-drv32=d;vsddrvdll=d"
         );
     }
 }
