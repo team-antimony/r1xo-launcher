@@ -2,6 +2,21 @@
 
 Versions follow SemVer 2.0.0 (`MAJOR.MINOR.PATCH`), tagged `vX.Y.Z`.
 
+## Unreleased
+
+- Fixed (Backend & Proton): Replaced `tasklist`/`netstat`/`taskkill`/`lsof` subprocess polling with native OS process
+  enumeration and TCP listener lookups (`CreateToolhelp32Snapshot`/`GetExtendedTcpTable` on Windows, `/proc` on Linux),
+  added graceful backend shutdown and readiness checks via `local_auth.control`, extended backend startup headroom under
+  Wine/Proton, failed fast with `backend.log` diagnostics instead of launching into Error 100, fixed backend log-tailer
+  thread leaks, auto-injected `WINEDLLOVERRIDES=version=n,b` when running Windows `r1xo.exe` under Wine/Proton, and
+  fixed Linux Proton (`proton run`) invocation, `Z:\` env-path translation, and wrapper-exit backend lifetime tracking.
+  Built and unit-tested on Windows and Linux (WSL2); not yet verified in a live Steam Proton session.
+  (`src/process.rs`, `src/launch.rs`, `src/lib.rs`)
+- Fixed (UI): Moved game-folder detection/hashing, folder picker, support-log export, process checks, and window-close
+  backend shutdown off the `tao`/`wry` event loop, and replaced the single `busy` flag with panic-safe in-flight
+  operation tracking to prevent UI lockups. Built and unit-tested on Windows; not yet exercised in a live GUI session.
+  (`src/ui/mod.rs`)
+
 ## 0.8.1 - 2026-12-18
 
 - Fixed (Linux): The launcher GUI now opens on Wayland sessions (including Steam Deck Desktop Mode) instead of exiting
