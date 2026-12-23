@@ -1540,6 +1540,10 @@ fn build_windows_or_wine_command(
                     let overrides = merge_wine_dll_overrides(existing_overrides.as_deref());
                     cmd.env("WINEDLLOVERRIDES", overrides);
                 }
+                // Avoid 30-60s Wine WINSPOOL.DRV libcups DllMain hang on hosts without a running CUPS daemon.
+                if env::var_os("CUPS_SERVER").is_none() {
+                    cmd.env("CUPS_SERVER", "/nonexistent.sock");
+                }
                 return Ok(cmd);
             }
             ResolvedRunner::Wine { bin, label, .. } => {
@@ -1565,6 +1569,11 @@ fn build_windows_or_wine_command(
                                 ));
                             }
                         }
+                    } else if inv.prefix_dxvk_version.is_some() {
+                        // Force Wine builtin D3D DLLs when the user disables DXVK on a prefix that has DXVK DLLs installed.
+                        for dll in ["d3d8", "d3d9", "d3d10core", "d3d11", "dxgi"] {
+                            required_overrides.push((dll, "b"));
+                        }
                     }
                 }
 
@@ -1574,6 +1583,10 @@ fn build_windows_or_wine_command(
                 cmd.env("WINEARCH", "win64");
                 cmd.env("WINEESYNC", if wine_prefs.esync { "1" } else { "0" });
                 cmd.env("WINEFSYNC", if wine_prefs.fsync { "1" } else { "0" });
+                // Avoid 30-60s Wine WINSPOOL.DRV libcups DllMain hang on hosts without a running CUPS daemon.
+                if env::var_os("CUPS_SERVER").is_none() {
+                    cmd.env("CUPS_SERVER", "/nonexistent.sock");
+                }
                 if !required_overrides.is_empty() {
                     let overrides = runners::merge_dll_overrides(
                         existing_overrides.as_deref(),

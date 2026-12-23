@@ -847,8 +847,28 @@ fn classify_explicit_runner(path: &Path, source_label: &str) -> Result<ResolvedR
     }
 }
 
+/// Returns `true` when the Linux host has a 32-bit ELF dynamic linker (`lib32-glibc`),
+/// required by multilib Wine builds such as Bottles Soda (`i386-unix`).
+pub fn host_has_32bit_loader() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/lib/ld-linux.so.2").exists() || Path::new("/lib32/ld-linux.so.2").exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 fn pick_best_managed(managed: &[InstalledRunner]) -> Option<&InstalledRunner> {
-    for kind in [RunnerKind::Soda, RunnerKind::WineProton, RunnerKind::GeProton] {
+    // Prefer pure-WoW64 Kron4ek Wine-Proton first (zero 32-bit host library dependencies),
+    // then Soda (only when 32-bit multilib loader exists, or as last resort), then GE-Proton.
+    let order: &[RunnerKind] = if host_has_32bit_loader() {
+        &[RunnerKind::WineProton, RunnerKind::Soda, RunnerKind::GeProton]
+    } else {
+        &[RunnerKind::WineProton, RunnerKind::GeProton, RunnerKind::Soda]
+    };
+    for &kind in order {
         if let Some(r) = managed.iter().find(|m| m.kind == kind) {
             return Some(r);
         }
@@ -1201,6 +1221,9 @@ pub fn ensure_prefix_initialized(wine_bin: &Path, prefix_dir: &Path) -> Result<(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    if env::var_os("CUPS_SERVER").is_none() {
+        cmd.env("CUPS_SERVER", "/nonexistent.sock");
+    }
 
     let out = cmd
         .output()
