@@ -2,6 +2,16 @@
 
 Versions follow SemVer 2.0.0 (`MAJOR.MINOR.PATCH`), tagged `vX.Y.Z`.
 
+## 0.9.1 - 2026-12-23
+
+- Fixed (Dedicated & Custom Servers on Proton & Linux): Forwarded the launcher's resolved managed Linux Wine/Proton
+  runner (`R1_WINE`), isolated `WINEPREFIX`, `WINEARCH=win64`, `WINEESYNC`/`WINEFSYNC`, and
+  `CUPS_SERVER=/nonexistent.sock` to both the local Demonware backend (for on-demand custom-game servers) and
+  `start-server.sh` (for **HOST SERVER**), bypassed Wine/Proton's no-op `powershell.exe` stub when launching
+  `codoMP_319.exe` directly under Proton, broadened `--custom-game-launcher` fallback discovery to `start-server.ps1`
+  and `bin/codoMP_319(.exe)`, and recognized native `bin/codoMP_319` binaries in server availability detection.
+  Verified with 73 Rust unit tests on both Windows and Arch Linux (0 warnings). (`src/launch.rs`, `src/ui/mod.rs`)
+
 ## 0.9.0 - 2026-12-23
 
 - Added (Linux Runners): Added a Linux-only **Runners** tab (hidden on Windows/macOS) to download, checksum-verify,
