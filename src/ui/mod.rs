@@ -1276,7 +1276,8 @@ impl LauncherState {
                 .server_dir
                 .join("bin")
                 .join("codoMP_319.exe")
-                .is_file();
+                .is_file()
+            || self.paths.server_dir.join("bin").join("codoMP_319").is_file();
 
         let detection = if self.detecting_game {
             DetectionPayload {

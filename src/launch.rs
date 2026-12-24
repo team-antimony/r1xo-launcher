@@ -556,6 +556,107 @@ pub fn ensure_local_backend(
     )
 }
 
+/// Resolved Wine/Proton environment forwarded to the local backend and `start-server.sh`
+/// on Linux so on-demand custom-game servers and **HOST SERVER** reuse the launcher's
+/// managed Kron4ek/Soda/GE-Proton runner and isolated prefix without requiring system `wine`.
+#[derive(Debug, Clone)]
+struct LinuxServerWineEnv {
+    r1_wine: PathBuf,
+    wine_prefix: PathBuf,
+    steam_compat_data_path: Option<PathBuf>,
+    steam_compat_client_install_path: Option<PathBuf>,
+    esync: bool,
+    fsync: bool,
+    label: String,
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_linux_server_wine_env(
+    wine_bin: Option<&Path>,
+    wine_prefix: Option<&Path>,
+    wine_prefs: &WinePrefs,
+    runners_dir: &Path,
+    default_prefix_dir: &Path,
+) -> Option<LinuxServerWineEnv> {
+    let prefix = wine_prefix
+        .map(PathBuf::from)
+        .unwrap_or_else(|| runners::effective_prefix_dir(wine_prefs, default_prefix_dir));
+    let _ = fs::create_dir_all(&prefix);
+    let inv = runners::scan_local_runners(runners_dir, &prefix);
+    let resolved = runners::resolve_linux_runner(wine_bin, wine_prefs, &inv).ok()?;
+    match resolved {
+        ResolvedRunner::Wine { bin, label, .. } => Some(LinuxServerWineEnv {
+            r1_wine: bin,
+            wine_prefix: prefix,
+            steam_compat_data_path: None,
+            steam_compat_client_install_path: None,
+            esync: wine_prefs.esync,
+            fsync: wine_prefs.fsync,
+            label,
+        }),
+        ResolvedRunner::Proton { script, label, .. } => {
+            // Prefer Proton's inner `files/bin/wine` so both `start-server.sh` and direct
+            // Python server launches work without needing a `proton run` wrapper.
+            let inner_wine = script
+                .parent()
+                .map(|p| p.join("files").join("bin").join("wine"))
+                .filter(|p| p.is_file());
+            if let Some(bin) = inner_wine {
+                let pfx = prefix.join("pfx");
+                let effective_prefix = if pfx.is_dir() { pfx } else { prefix.clone() };
+                Some(LinuxServerWineEnv {
+                    r1_wine: bin,
+                    wine_prefix: effective_prefix,
+                    steam_compat_data_path: Some(prefix),
+                    steam_compat_client_install_path: runners::find_steam_root_for_proton(&script),
+                    esync: wine_prefs.esync,
+                    fsync: wine_prefs.fsync,
+                    label,
+                })
+            } else {
+                Some(LinuxServerWineEnv {
+                    r1_wine: script.clone(),
+                    wine_prefix: prefix.clone(),
+                    steam_compat_data_path: Some(prefix),
+                    steam_compat_client_install_path: runners::find_steam_root_for_proton(&script),
+                    esync: wine_prefs.esync,
+                    fsync: wine_prefs.fsync,
+                    label,
+                })
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resolve_linux_server_wine_env(
+    _wine_bin: Option<&Path>,
+    _wine_prefix: Option<&Path>,
+    _wine_prefs: &WinePrefs,
+    _runners_dir: &Path,
+    _default_prefix_dir: &Path,
+) -> Option<LinuxServerWineEnv> {
+    None
+}
+
+fn apply_linux_server_wine_env(cmd: &mut Command, wine_env: &LinuxServerWineEnv) {
+    cmd.env("R1_WINE", &wine_env.r1_wine);
+    cmd.env("WINEPREFIX", &wine_env.wine_prefix);
+    cmd.env("WINEARCH", "win64");
+    cmd.env("WINEESYNC", if wine_env.esync { "1" } else { "0" });
+    cmd.env("WINEFSYNC", if wine_env.fsync { "1" } else { "0" });
+    if env::var_os("CUPS_SERVER").is_none() {
+        cmd.env("CUPS_SERVER", "/nonexistent.sock");
+    }
+    if let Some(compat) = &wine_env.steam_compat_data_path {
+        cmd.env("STEAM_COMPAT_DATA_PATH", compat);
+        cmd.env("STEAM_COMPAT_APP_ID", "0");
+    }
+    if let Some(steam_root) = &wine_env.steam_compat_client_install_path {
+        cmd.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", steam_root);
+    }
+}
+
 /// Starts the local Demonware backend (`backend/local_auth/server.py`) with
 /// `CREATE_NO_WINDOW` on Windows, piping stdout/stderr asynchronously to
 /// `backend.log` and an optional UI log channel (`log_tx`).
@@ -566,6 +667,31 @@ pub fn ensure_local_backend_with_log(
     player_name: &str,
     game_server: &str,
     steam: Option<&SteamEnv>,
+    log_tx: Option<mpsc::Sender<String>>,
+    backend_log_path: Option<&Path>,
+    logs: &mut Vec<String>,
+) -> Result<Option<Child>, String> {
+    ensure_local_backend_inner(
+        client_dir,
+        game_dir,
+        player_name,
+        game_server,
+        steam,
+        None,
+        log_tx,
+        backend_log_path,
+        logs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_local_backend_inner(
+    client_dir: &Path,
+    game_dir: Option<&Path>,
+    player_name: &str,
+    game_server: &str,
+    steam: Option<&SteamEnv>,
+    linux_wine_env: Option<&LinuxServerWineEnv>,
     log_tx: Option<mpsc::Sender<String>>,
     backend_log_path: Option<&Path>,
     logs: &mut Vec<String>,
@@ -626,12 +752,14 @@ pub fn ensure_local_backend_with_log(
         runner.program().display()
     ));
     // Wire on-demand custom-game launcher when a staged server/ sits beside or inside client_dir.
-    let server_script = custom_game_launcher_script(cfg!(windows));
+    let server_scripts = custom_game_launcher_scripts(cfg!(windows));
     let mut server_launcher_candidates = Vec::new();
-    if let Some(parent) = client_dir.parent() {
-        server_launcher_candidates.push(parent.join("server").join(server_script));
+    for rel in server_scripts {
+        if let Some(parent) = client_dir.parent() {
+            server_launcher_candidates.push(parent.join("server").join(rel));
+        }
+        server_launcher_candidates.push(client_dir.join("server").join(rel));
     }
-    server_launcher_candidates.push(client_dir.join("server").join(server_script));
     if let Some(launcher_path) = server_launcher_candidates.into_iter().find(|p| p.is_file()) {
         cmd.arg("--custom-game-launcher").arg(launcher_path);
     }
@@ -639,6 +767,14 @@ pub fn ensure_local_backend_with_log(
         cmd.arg("--custom-game-dir").arg(gdir);
         cmd.env("R1_GAME_DIR", gdir);
         cmd.env("R1MOD_GAME_DIR", gdir);
+    }
+    if let Some(wine_env) = linux_wine_env {
+        apply_linux_server_wine_env(&mut cmd, wine_env);
+        logs.push(format!(
+            "forwarding managed Wine runner to local backend: {} ({})",
+            wine_env.label,
+            wine_env.r1_wine.display()
+        ));
     }
     let default_log = backend_dir.join("backend.log");
     let log_file_path = backend_log_path.unwrap_or(&default_log);
@@ -880,11 +1016,21 @@ fn apply_no_window(cmd: &mut Command) {
     }
 }
 
+#[cfg(test)]
 fn custom_game_launcher_script(is_windows: bool) -> &'static str {
+    custom_game_launcher_scripts(is_windows)[0]
+}
+
+fn custom_game_launcher_scripts(is_windows: bool) -> &'static [&'static str] {
     if is_windows {
-        "start-server.ps1"
+        &["start-server.ps1", "bin/codoMP_319.exe"]
     } else {
-        "start-server.sh"
+        &[
+            "start-server.sh",
+            "start-server.ps1",
+            "bin/codoMP_319",
+            "bin/codoMP_319.exe",
+        ]
     }
 }
 
@@ -1110,12 +1256,31 @@ pub fn launch_client_with_log(
         env_sdk.as_deref(),
         &opts.client_dir,
     );
-    let mut backend_child = ensure_local_backend_with_log(
+    let default_runners_dir = opts
+        .runners_dir
+        .clone()
+        .or_else(|| opts.client_dir.parent().map(|p| p.join("runners")))
+        .unwrap_or_else(|| opts.client_dir.join("runners"));
+    let default_prefix_dir = opts
+        .default_prefix_dir
+        .clone()
+        .or_else(|| opts.client_dir.parent().map(|p| p.join("prefix")))
+        .unwrap_or_else(|| opts.client_dir.join("prefix"));
+    let linux_wine_env = resolve_linux_server_wine_env(
+        opts.wine_bin.as_deref(),
+        opts.wine_prefix.as_deref(),
+        &opts.wine_prefs,
+        &default_runners_dir,
+        &default_prefix_dir,
+    );
+
+    let mut backend_child = ensure_local_backend_inner(
         &opts.client_dir,
         Some(&opts.game_dir),
         &opts.player_name,
         &opts.game_server,
         Some(&steam_env),
+        linux_wine_env.as_ref(),
         log_tx,
         backend_log_path,
         &mut logs,
@@ -1127,17 +1292,6 @@ pub fn launch_client_with_log(
     let mut game_args = vec!["-q".to_string()];
     game_args.extend(build_video_args(&opts.video));
     game_args.extend(opts.extra_args.iter().cloned());
-
-    let default_runners_dir = opts
-        .runners_dir
-        .clone()
-        .or_else(|| opts.client_dir.parent().map(|p| p.join("runners")))
-        .unwrap_or_else(|| opts.client_dir.join("runners"));
-    let default_prefix_dir = opts
-        .default_prefix_dir
-        .clone()
-        .or_else(|| opts.client_dir.parent().map(|p| p.join("prefix")))
-        .unwrap_or_else(|| opts.client_dir.join("prefix"));
 
     let mut cmd = build_windows_or_wine_command(
         &opts.exe_path,
@@ -1290,7 +1444,9 @@ pub fn launch_server(opts: &ServerLaunchOptions) -> Result<LaunchOutcome, String
     #[cfg(target_os = "windows")]
     {
         let ps1 = opts.server_dir.join("start-server.ps1");
-        if ps1.is_file() {
+        // Wine/Proton ships a no-op powershell.exe stub, so skip start-server.ps1 under Wine
+        // and prepare + spawn codoMP_319.exe directly below.
+        if ps1.is_file() && !is_running_under_wine() {
             let mut cmd = Command::new("powershell.exe");
             cmd.current_dir(&opts.server_dir)
                 .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
@@ -1348,6 +1504,17 @@ pub fn launch_server(opts: &ServerLaunchOptions) -> Result<LaunchOutcome, String
     {
         let sh = opts.server_dir.join("start-server.sh");
         if sh.is_file() {
+            let default_runners_dir = opts
+                .runners_dir
+                .clone()
+                .or_else(|| opts.server_dir.parent().map(|p| p.join("runners")))
+                .unwrap_or_else(|| opts.server_dir.join("runners"));
+            let default_prefix_dir = opts
+                .default_prefix_dir
+                .clone()
+                .or_else(|| opts.server_dir.parent().map(|p| p.join("prefix")))
+                .unwrap_or_else(|| opts.server_dir.join("prefix"));
+            let mut logs = Vec::new();
             let mut cmd = Command::new("sh");
             cmd.current_dir(&opts.server_dir).arg(&sh);
             if let Some(gdir) = opts.game_dir.as_deref().filter(|p| p.is_dir()) {
@@ -1361,15 +1528,32 @@ pub fn launch_server(opts: &ServerLaunchOptions) -> Result<LaunchOutcome, String
             {
                 cmd.env("R1_MASTER", master);
             }
+            if let Some(wine_env) = resolve_linux_server_wine_env(
+                opts.wine_bin.as_deref(),
+                opts.wine_prefix.as_deref(),
+                &opts.wine_prefs,
+                &default_runners_dir,
+                &default_prefix_dir,
+            ) {
+                apply_linux_server_wine_env(&mut cmd, &wine_env);
+                logs.push(format!(
+                    "using {} ({}) for dedicated server",
+                    wine_env.label,
+                    wine_env.r1_wine.display()
+                ));
+            } else if env::var_os("CUPS_SERVER").is_none() {
+                cmd.env("CUPS_SERVER", "/nonexistent.sock");
+            }
             cmd.args(&opts.extra_args);
             let child = cmd
                 .spawn()
                 .map_err(|e| format!("could not run {}: {e}", sh.display()))?;
-            let logs = vec![format!(
+            register_server_pid(child.id());
+            logs.push(format!(
                 "started dedicated server pid {} ({})",
                 child.id(),
                 sh.display()
-            )];
+            ));
             return Ok(LaunchOutcome {
                 child: Some(child),
                 exit_code: None,
@@ -1406,10 +1590,11 @@ pub fn launch_server(opts: &ServerLaunchOptions) -> Result<LaunchOutcome, String
         .unwrap_or_else(|| opts.server_dir.join("prefix"));
 
     let mut logs = Vec::new();
+    let (launch_args, working_dir) = prepare_direct_server_args(opts, &exe_path, &mut logs)?;
     let mut cmd = build_windows_or_wine_command(
         &exe_path,
-        &opts.server_dir,
-        &opts.extra_args,
+        &working_dir,
+        &launch_args,
         opts.wine_bin.as_deref(),
         opts.wine_prefix.as_deref(),
         &opts.wine_prefs,
@@ -1418,6 +1603,8 @@ pub fn launch_server(opts: &ServerLaunchOptions) -> Result<LaunchOutcome, String
         false,
         &mut logs,
     )?;
+    cmd.env("CODOL_NO_ERROR_BOX", "1");
+    cmd.env("CODOL_HEADLESS", "1");
 
     let mut child = cmd
         .spawn()
@@ -1448,6 +1635,187 @@ pub fn launch_server(opts: &ServerLaunchOptions) -> Result<LaunchOutcome, String
         exit_code: None,
         logs,
     })
+}
+
+/// Prepares runtime home/config and builds the `+set ... +map mp_nuked` argv for a
+/// direct `codoMP_319.exe` launch (used under Wine/Proton where `powershell.exe` is a
+/// no-op stub, or when `start-server.{ps1,sh}` is absent).
+fn prepare_direct_server_args(
+    opts: &ServerLaunchOptions,
+    exe_path: &Path,
+    logs: &mut Vec<String>,
+) -> Result<(Vec<String>, PathBuf), String> {
+    let data_dir = opts.server_dir.join("data");
+    let cfg_template = opts.server_dir.join("config").join("codomp319.mp.cfg.in");
+    let Some(game_dir) = opts.game_dir.as_deref().filter(|p| p.is_dir()) else {
+        return Ok((opts.extra_args.clone(), opts.server_dir.clone()));
+    };
+    if !data_dir.is_dir() || !cfg_template.is_file() {
+        return Ok((opts.extra_args.clone(), opts.server_dir.clone()));
+    }
+
+    let format_path = |p: &Path| -> String {
+        if cfg!(target_os = "windows") {
+            p.to_string_lossy().into_owned()
+        } else {
+            posix_to_wine_path(p)
+        }
+    };
+
+    // Shared security key
+    let mut security_key = data_dir.join("state").join("securitykey.bin");
+    if let Some(above) = opts.server_dir.parent() {
+        for cand in [
+            above.join("backend").join("state").join("securitykey.bin"),
+            above
+                .join("client")
+                .join("backend")
+                .join("state")
+                .join("securitykey.bin"),
+        ] {
+            if cand.is_file() {
+                security_key = cand;
+                break;
+            }
+        }
+    }
+    if !security_key.is_file() {
+        if let Some(parent) = security_key.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        // Deterministic fallback bytes are avoided: mix system time + pid via SHA-256.
+        let mut hasher = Sha256::new();
+        hasher.update(std::process::id().to_le_bytes());
+        if let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            hasher.update(dur.as_nanos().to_le_bytes());
+        }
+        let digest = hasher.finalize();
+        fs::write(&security_key, &digest[..16])
+            .map_err(|e| format!("failed to write {}: {e}", security_key.display()))?;
+    }
+    let _ = fs::create_dir_all(data_dir.join("state").join("profiles"));
+
+    let server_home = data_dir.join("home").join("mp");
+    let main_dir = server_home.join("main");
+    fs::create_dir_all(&main_dir)
+        .map_err(|e| format!("failed to create {}: {e}", main_dir.display()))?;
+    let raw_cfg = fs::read_to_string(&cfg_template)
+        .map_err(|e| format!("failed to read {}: {e}", cfg_template.display()))?;
+    let mut out_cfg = String::with_capacity(raw_cfg.len() + 64);
+    for line in raw_cfg.lines() {
+        if line.starts_with("set g_gametype ") {
+            out_cfg.push_str("set g_gametype war\n");
+        } else {
+            out_cfg.push_str(line);
+            out_cfg.push('\n');
+        }
+    }
+    fs::write(main_dir.join("codomp319.cfg"), out_cfg)
+        .map_err(|e| format!("failed to write codomp319.cfg: {e}"))?;
+
+    let master = opts
+        .master
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("master.imaginary.network:20810");
+
+    let mut args = vec![
+        "+set".to_string(),
+        "rcon_password".to_string(),
+        "r1modlocal".to_string(),
+        "+set".to_string(),
+        "dedicated".to_string(),
+        "1".to_string(),
+        "+set".to_string(),
+        "fs_basepath".to_string(),
+        format_path(&data_dir.join("base")),
+        "+set".to_string(),
+        "fs_homepath".to_string(),
+        format_path(&server_home),
+        "+set".to_string(),
+        "net_enabled".to_string(),
+        "1".to_string(),
+        "+set".to_string(),
+        "net_ip".to_string(),
+        "127.0.0.1".to_string(),
+        "+set".to_string(),
+        "net_port".to_string(),
+        "28962".to_string(),
+        "+set".to_string(),
+        "logfile".to_string(),
+        "1".to_string(),
+        "+set".to_string(),
+        "developer".to_string(),
+        "0".to_string(),
+        "+set".to_string(),
+        "sv_fps".to_string(),
+        "30".to_string(),
+        "+set".to_string(),
+        "codol_securityKeyPath".to_string(),
+        format_path(&security_key),
+        "+set".to_string(),
+        "codol_admissionPath".to_string(),
+        format_path(&data_dir.join("state").join("game_admissions.txt")),
+        "+set".to_string(),
+        "codol_zoneType".to_string(),
+        "mp".to_string(),
+        "+set".to_string(),
+        "sv_maxclients".to_string(),
+        "18".to_string(),
+    ];
+    let r1dbg = data_dir.join("overlays").join("r1dbg");
+    if r1dbg.is_dir() {
+        args.extend([
+            "+set".to_string(),
+            "codol_scriptOverlay".to_string(),
+            format_path(&r1dbg),
+        ]);
+    }
+    let models = data_dir.join("models");
+    if models.is_dir() {
+        args.extend([
+            "+set".to_string(),
+            "codol_319ModelPath".to_string(),
+            format_path(&models),
+        ]);
+    }
+    args.extend([
+        "+set".to_string(),
+        "codol_sessionMap".to_string(),
+        "mp_nuked".to_string(),
+        "+exec".to_string(),
+        "codomp319.cfg".to_string(),
+        "+set".to_string(),
+        "codol_319IipsPath".to_string(),
+        format_path(game_dir),
+        "+set".to_string(),
+        "codol_319ZonePath".to_string(),
+        format_path(&game_dir.join("client_shipRetail").join("chinese")),
+        "+set".to_string(),
+        "codol_usermapsPath".to_string(),
+        format_path(&game_dir.join("usermaps")),
+        "+set".to_string(),
+        "g_gametype".to_string(),
+        "war".to_string(),
+        "+set".to_string(),
+        "sv_master1".to_string(),
+        master.to_string(),
+        "+map".to_string(),
+        "mp_nuked".to_string(),
+    ]);
+    args.extend(opts.extra_args.iter().cloned());
+
+    let working_dir = exe_path
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| opts.server_dir.clone());
+    logs.push(format!(
+        "prepared direct server launch ({}, home {})",
+        exe_path.display(),
+        server_home.display()
+    ));
+    Ok((args, working_dir))
 }
 
 fn merge_wine_dll_overrides(existing: Option<&str>) -> String {
