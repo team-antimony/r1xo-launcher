@@ -1023,11 +1023,13 @@ fn custom_game_launcher_script(is_windows: bool) -> &'static str {
 
 fn custom_game_launcher_scripts(is_windows: bool) -> &'static [&'static str] {
     if is_windows {
-        &["start-server.ps1", "bin/codoMP_319.exe"]
+        &["start-server.ps1", "bin/r1xo_dedrun.exe", "bin/codoMP_319.exe"]
     } else {
         &[
             "start-server.sh",
             "start-server.ps1",
+            "bin/r1xo_dedrun",
+            "bin/r1xo_dedrun.exe",
             "bin/codoMP_319",
             "bin/codoMP_319.exe",
         ]
@@ -1562,21 +1564,46 @@ pub fn launch_server(opts: &ServerLaunchOptions) -> Result<LaunchOutcome, String
         }
     }
 
-    let exe_name = opts.exe_name.as_deref().unwrap_or("codoMP_319.exe");
-    let direct = opts.server_dir.join(exe_name);
-    let in_bin = opts.server_dir.join("bin").join(exe_name);
-    let exe_path = if direct.is_file() {
-        direct
-    } else if in_bin.is_file() {
-        in_bin
+    let exe_path = if let Some(explicit) = opts.exe_name.as_deref() {
+        let direct = opts.server_dir.join(explicit);
+        let in_bin = opts.server_dir.join("bin").join(explicit);
+        if direct.is_file() {
+            direct
+        } else if in_bin.is_file() {
+            in_bin
+        } else {
+            return Err(format!(
+                "staged dedicated server not found in {} (checked {} and {})",
+                opts.server_dir.display(),
+                direct.display(),
+                in_bin.display()
+            ));
+        }
     } else {
-        return Err(format!(
-            "staged dedicated server not found in {} (checked {} and {})",
-            opts.server_dir.display(),
-            direct.display(),
-            in_bin.display()
-        ));
+        let candidates = [
+            opts.server_dir.join("bin").join("r1xo_dedrun.exe"),
+            opts.server_dir.join("r1xo_dedrun.exe"),
+            opts.server_dir.join("bin").join("codoMP_319.exe"),
+            opts.server_dir.join("codoMP_319.exe"),
+        ];
+        candidates
+            .into_iter()
+            .find(|p| p.is_file())
+            .ok_or_else(|| {
+                format!(
+                    "staged dedicated server not found in {} (expected bin/r1xo_dedrun.exe)",
+                    opts.server_dir.display()
+                )
+            })?
     };
+
+    if exe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("r1xo_dedrun.exe"))
+    {
+        verify_server_manifest(&opts.server_dir, &exe_path)?;
+    }
 
     let default_runners_dir = opts
         .runners_dir
@@ -2150,10 +2177,101 @@ pub fn stop_client_processes() -> Result<Vec<String>, String> {
     Ok(logs)
 }
 
-/// Terminates running r1xo dedicated server processes (`codoMP_319.exe` / `codoMP_319_debug.exe`).
+/// Verifies `manifest.json` against `r1xo_dedrun.exe` (filename, SHA-256, and version_hash)
+/// before spawning, preventing renamed or mismatched server runs.
+pub fn verify_server_manifest(server_dir: &Path, exe_path: &Path) -> Result<(), String> {
+    let manifest_path = [
+        server_dir.join("manifest.json"),
+        exe_path
+            .parent()
+            .map(|p| p.join("manifest.json"))
+            .unwrap_or_default(),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+    .ok_or_else(|| {
+        format!(
+            "missing r1xo-server manifest.json next to {}; re-download the official r1xo-server release",
+            exe_path.display()
+        )
+    })?;
+
+    let raw = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("malformed manifest {}: {e}", manifest_path.display()))?;
+
+    let schema = val.get("schema").and_then(|v| v.as_u64()).unwrap_or(0);
+    let component = val.get("component").and_then(|v| v.as_str()).unwrap_or("");
+    let version = val.get("version").and_then(|v| v.as_str()).unwrap_or("");
+    let version_hash = val
+        .get("version_hash")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let bin = val
+        .get("binary")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| format!("manifest {} missing binary section", manifest_path.display()))?;
+    let bin_name = bin.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let bin_sha = bin.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
+
+    if schema != 1 || component != "r1xo-server" || version.is_empty() || bin_sha.len() != 64 {
+        return Err(format!(
+            "invalid r1xo-server manifest {}",
+            manifest_path.display()
+        ));
+    }
+
+    let actual_name = exe_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if !actual_name.eq_ignore_ascii_case(bin_name) {
+        return Err(format!(
+            "server binary name mismatch (renamed?): running '{actual_name}', manifest expects '{bin_name}'"
+        ));
+    }
+
+    let mut file = File::open(exe_path)
+        .map_err(|e| format!("failed to open {} for SHA-256 verification: {e}", exe_path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("failed reading {}: {e}", exe_path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual_sha = format!("{:x}", hasher.finalize());
+    if !constant_time_eq(actual_sha.as_bytes(), bin_sha.to_ascii_lowercase().as_bytes()) {
+        return Err(format!(
+            "r1xo_dedrun.exe SHA-256 mismatch for v{version}: binary does not match manifest.json"
+        ));
+    }
+
+    let vh_payload = format!("r1xo-server|{version}|{bin_name}|{actual_sha}");
+    let computed_vh = format!("{:x}", Sha256::digest(vh_payload.as_bytes()));
+    if !constant_time_eq(
+        computed_vh.as_bytes(),
+        version_hash.to_ascii_lowercase().as_bytes(),
+    ) {
+        return Err(format!(
+            "manifest.json version_hash check failed for r1xo_dedrun.exe v{version}"
+        ));
+    }
+
+    Ok(())
+}
+
+/// Terminates running r1xo dedicated server processes (`r1xo_dedrun.exe` / legacy `codoMP_319.exe`).
 pub fn stop_server_processes() -> Result<Vec<String>, String> {
     let mut logs = Vec::new();
-    let killed = kill_processes_by_name(&["codoMP_319.exe", "codoMP_319_debug.exe"]);
+    let killed = kill_processes_by_name(&[
+        "r1xo_dedrun.exe",
+        "r1xo_dedrun_debug.exe",
+        "codoMP_319.exe",
+        "codoMP_319_debug.exe",
+    ]);
     if !killed.is_empty() {
         logs.push(format!(
             "Stopped dedicated server (PID {}).",

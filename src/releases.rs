@@ -1557,13 +1557,21 @@ pub fn validate_unpacked_component_dir(unpack_dir: &Path, component: Component) 
             }
         }
         Component::Server => {
-            let has_bin = unpack_dir.join("bin").join("codoMP_319.exe").is_file()
+            let has_dedrun = unpack_dir.join("bin").join("r1xo_dedrun.exe").is_file()
+                || unpack_dir.join("bin").join("r1xo_dedrun").is_file();
+            let has_legacy = unpack_dir.join("bin").join("codoMP_319.exe").is_file()
                 || unpack_dir.join("bin").join("codoMP_319").is_file();
+            let has_bin = has_dedrun || has_legacy;
             let has_launcher = unpack_dir.join("start-server.ps1").is_file()
                 || unpack_dir.join("start-server.sh").is_file();
             if !has_bin || !has_launcher {
                 return Err(ReleaseError::Zip(
-                    "invalid server release archive: missing bin/codoMP_319(.exe) or start-server script".to_string(),
+                    "invalid server release archive: missing bin/r1xo_dedrun(.exe) or start-server script".to_string(),
+                ));
+            }
+            if has_dedrun && !unpack_dir.join("manifest.json").is_file() {
+                return Err(ReleaseError::Zip(
+                    "invalid server release archive: missing manifest.json for r1xo_dedrun".to_string(),
                 ));
             }
         }

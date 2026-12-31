@@ -678,6 +678,8 @@ mod tests {
     fn skip_filter_ignores_launcher_server_and_iips_host() {
         assert!(should_skip_exe("r1xo.exe"));
         assert!(should_skip_exe("r1xo-launcher.exe"));
+        assert!(should_skip_exe("r1xo_dedrun.exe"));
+        assert!(should_skip_exe("r1xo_dedrun_debug.exe"));
         assert!(should_skip_exe("codoMP_319.exe"));
         assert!(should_skip_exe("codoMP_319_debug.exe"));
         assert!(should_skip_exe("IIPSHostApp.exe"));
