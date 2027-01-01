@@ -2,6 +2,11 @@
 
 Versions follow SemVer 2.0.0 (`MAJOR.MINOR.PATCH`), tagged `vX.Y.Z`.
 
+## 0.10.0 - 2026-12-31
+
+- Added (Dedicated Server Integrity): Added support for the renamed `r1xo_dedrun.exe` dedicated server binary and
+  pre-launch `manifest.json` filename, version, and SHA-256 verification before starting local dedicated servers.
+
 ## 0.9.1 - 2026-12-23
 
 - Fixed (Dedicated & Custom Servers on Proton & Linux): Forwarded the launcher's resolved managed Linux Wine/Proton
